@@ -21,6 +21,9 @@ use strum::{Display, EnumIter, FromRepr};
 pub struct App {
     pub state: AppState,
     pub selected_tab: SelectedTab,
+    pub show_gpg_key: bool,
+    pub gpg_key_scroll: u16,
+    pub contact_selection: u8,
     pub area_change: Option<ratatui::layout::Rect>,
     pub api_state: SharedApiState,
 }
@@ -33,7 +36,7 @@ pub enum AppState {
     Quitting,
 }
 
-#[derive(Default, Clone, Copy, Display, FromRepr, EnumIter)]
+#[derive(Default, Clone, Copy, Display, FromRepr, EnumIter, PartialEq, Eq)]
 pub enum SelectedTab {
     #[default]
     #[strum(to_string = "Home")]
