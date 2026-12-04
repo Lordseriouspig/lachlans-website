@@ -16,6 +16,7 @@
  */
 use std::env;
 use crate::app::models::client_event::{ClientInput, ClientKey, WireInput};
+use crate::app::models::sessions::session::ServerMessage;
 use crate::app::models::sessions::shared_sessions::SharedSessions;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
@@ -200,7 +201,7 @@ async fn ws_handler(
 
 async fn handle_socket(
     mut socket: WebSocket,
-    mut rx: broadcast::Receiver<Vec<u8>>,
+    mut rx: broadcast::Receiver<ServerMessage>,
     tx: UnboundedSender<ClientInput>,
 ) {
     WEBSOCKET_CONNECTIONS_ACTIVE.fetch_add(1, Ordering::Relaxed);
@@ -210,10 +211,20 @@ async fn handle_socket(
             // tx to client
             result = rx.recv() => {
                 match result {
-                    Ok(bytes) => {
-                        tracing::trace!(msg = ?bytes, "tx to client");
+                    Ok(ServerMessage::TerminalFrame(bytes)) => {
+                        tracing::trace!(len = bytes.len(), "tx terminal frame");
                         if let Err(e) = socket.send(Message::Binary(bytes.into())).await {
                             tracing::warn!(error = %e, "Error sending client message");
+                            break;
+                        }
+                    }
+                    Ok(ServerMessage::OpenUrl(url)) => {
+                        let message = serde_json::json!({
+                            "type": "open_url",
+                            "data": { "url": url },
+                        });
+                        if let Err(e) = socket.send(Message::Text(message.to_string().into())).await {
+                            tracing::warn!(error = %e, "Error sending open URL message");
                             break;
                         }
                     }

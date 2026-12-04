@@ -74,9 +74,16 @@ impl Widget for &App {
                 about_this_site::render(self.selected_tab.block(), inner_area, buf, &self.about_site_scroll)
             }
             SelectedTab::Projects => self.selected_tab.coming_soon(inner_area, buf),
-            SelectedTab::Contact => self.selected_tab.coming_soon(inner_area, buf),
+            SelectedTab::Contact => contact::render(
+                self.selected_tab.block(),
+                inner_area,
+                buf,
+                self.show_gpg_key,
+                self.gpg_key_scroll,
+                self.contact_selection,
+            ),
         }
-        render_footer(footer_area, buf);
+        render_footer(footer_area, buf, self.show_gpg_key, self.selected_tab);
     }
 }
 
@@ -108,10 +115,15 @@ fn render_title(area: Rect, buf: &mut Buffer) {
     "Lachlan's Website".bold().render(area, buf);
 }
 
-fn render_footer(area: Rect, buf: &mut Buffer) {
-    Line::raw("◄ ► to change tab | Press q to quit")
-        .centered()
-        .render(area, buf);
+fn render_footer(area: Rect, buf: &mut Buffer, showing_gpg_key: bool, selected_tab: SelectedTab) {
+    let footer = if showing_gpg_key {
+        "▲/▼ to scroll | Enter or Esc to close"
+    } else if selected_tab == SelectedTab::Contact {
+        "◄ ► to change tab | ▲/▼ to select | Enter to open | Press q to quit"
+    } else {
+        "◄ ► to change tab | Press q to quit"
+    };
+    Line::raw(footer).centered().render(area, buf);
 }
 
 impl SelectedTab {

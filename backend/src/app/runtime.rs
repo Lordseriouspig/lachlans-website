@@ -47,7 +47,11 @@ impl Session {
             }
             tokio::select! {
                 Some(input) = self.input_rx.recv() => {
-                    app.handle_input(input);
+                    if let Some(url) = app.handle_input(input) {
+                        let _ = self.output_tx.send(
+                            crate::app::models::sessions::session::ServerMessage::OpenUrl(url),
+                        );
+                    }
                 }
                 _ = tokio::time::sleep(tokio::time::Duration::from_millis(10)) => {
                     if app.state == AppState::NotReady {
@@ -77,18 +81,75 @@ impl App {
         Ok(())
     }
 
-    pub fn handle_input(&mut self, input: ClientInput) {
+    pub fn handle_input(&mut self, input: ClientInput) -> Option<&'static str> {
         tracing::debug!(?input, "Handling input");
         match input {
             ClientInput::Key(k) => self.handle_key(k),
-            ClientInput::Resize { cols, rows } => self.handle_resize(cols, rows),
-            ClientInput::Disconnect => self.quit(),
-            ClientInput::Ready => self.state = AppState::Running,
+            ClientInput::Resize { cols, rows } => {
+                self.handle_resize(cols, rows);
+                None
+            }
+            ClientInput::Disconnect => {
+                self.quit();
+                None
+            }
+            ClientInput::Ready => {
+                self.state = AppState::Running;
+                None
+            }
         }
     }
 
-    pub fn handle_key(&mut self, key: ClientKey) {
+    pub fn handle_key(&mut self, key: ClientKey) -> Option<&'static str> {
         tracing::debug!(?key, "Handling key");
+        if self.selected_tab == crate::app::models::state::SelectedTab::Contact && self.show_gpg_key
+        {
+            match key {
+                ClientKey::Enter | ClientKey::Escape => {
+                    self.show_gpg_key = false;
+                    self.gpg_key_scroll = 0;
+                }
+                ClientKey::ArrowDown => self.gpg_key_scroll = self.gpg_key_scroll.saturating_add(1),
+                ClientKey::ArrowUp => self.gpg_key_scroll = self.gpg_key_scroll.saturating_sub(1),
+                _ => {}
+            }
+            return None;
+        }
+
+        if self.selected_tab == crate::app::models::state::SelectedTab::Contact {
+            match key {
+                ClientKey::ArrowDown => {
+                    self.contact_selection = self.contact_selection.saturating_add(1).min(6)
+                }
+                ClientKey::ArrowUp => {
+                    self.contact_selection = self.contact_selection.saturating_sub(1)
+                }
+                ClientKey::Enter if self.contact_selection == 3 => {
+                    self.show_gpg_key = true;
+                    self.gpg_key_scroll = 0;
+                }
+                ClientKey::Enter => {
+                    return match self.contact_selection {
+                        0 => Some("https://hackclub.slack.com/"),
+                        2 => Some("mailto:contact@lachlanb.dev"),
+                        4 => Some(
+                            "https://keys.openpgp.org/vks/v1/by-fingerprint/1A52C0358E162816C5B57696D638C3907CE4FAF6",
+                        ),
+                        5 => Some("https://github.com/lordseriouspig"),
+                        6 => Some("https://github.com/lordseriouspig/lachlans-website"),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+            if matches!(
+                key,
+                ClientKey::ArrowUp | ClientKey::ArrowDown | ClientKey::Enter
+            ) {
+                return None;
+            }
+        }
+
         match key {
             ClientKey::Char('l') | ClientKey::ArrowRight => self.next_tab(),
             ClientKey::Char('h') | ClientKey::ArrowLeft => self.previous_tab(),
@@ -97,6 +158,7 @@ impl App {
             ClientKey::ArrowDown | ClientKey::Char('j') if self.selected_tab == crate::app::models::state::SelectedTab::AboutThisSite => { self.about_site_scroll = self.about_site_scroll.clone().position(self.about_site_scroll.get_position().saturating_add(1)); }
             _ => {}
         }
+        None
     }
 
     pub fn handle_resize(&mut self, cols: u16, rows: u16) {
