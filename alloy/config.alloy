@@ -22,12 +22,12 @@ prometheus.relabel "host" {
 
   rule {
     target_label = "instance"
-    replacement  = "tui_pi5"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_pi5"
+    replacement  = sys.env("INSTANCE")
   }
 }
 
@@ -48,18 +48,23 @@ prometheus.relabel "containers" {
 
   rule {
     source_labels = ["container_label_com_docker_compose_project"]
-    regex         = "tui"
+    regex         = "lachlans-website(-mirror)?"
     action        = "keep"
   }
 
   rule {
     target_label = "instance"
-    replacement  = "tui_pi5"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_containers"
+    replacement  = "lachlans-website_containers"
+  }
+
+  rule {
+    target_label = "application"
+    replacement  = "lachlans-website"
   }
 }
 
@@ -73,7 +78,7 @@ discovery.relabel "docker_logs" {
 
   rule {
     source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
-    regex         = "tui"
+    regex         = "lachlans-website(-mirror)?"
     action        = "keep"
   }
 
@@ -95,8 +100,8 @@ loki.source.docker "containers" {
   relabel_rules = discovery.relabel.docker_logs.rules
 
   labels = {
-    application = "tui",
-    host        = "tui_pi5",
+    application = "lachlans-website",
+    host        = sys.env("INSTANCE"),
   }
 
   forward_to = [loki.write.remote.receiver]
@@ -109,7 +114,7 @@ loki.write "remote" {
 }
 
 // Scrape the Rust backend's bearer-protected Prometheus endpoint.
-prometheus.scrape "tui_backend" {
+prometheus.scrape "lachlans-website_backend" {
   targets = [{
     "__address__" = "backend:4000",
   }]
@@ -122,25 +127,25 @@ prometheus.scrape "tui_backend" {
     credentials = sys.env("METRICS_TOKEN")
   }
 
-  forward_to = [prometheus.relabel.tui_backend.receiver]
+  forward_to = [prometheus.relabel.lachlans-website_backend.receiver]
 }
 
-prometheus.relabel "tui_backend" {
+prometheus.relabel "lachlans-website_backend" {
   forward_to = [prometheus.remote_write.remote.receiver]
 
   rule {
     target_label = "application"
-    replacement  = "tui"
+    replacement  = "lachlans-website"
   }
 
   rule {
     target_label = "instance"
-    replacement  = "tui_backend"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_backend"
+    replacement  = "lachlans-website_backend"
   }
 }
 
@@ -160,17 +165,17 @@ prometheus.relabel "cloudflared" {
 
   rule {
     target_label = "application"
-    replacement  = "tui"
+    replacement  = "lachlans-website"
   }
 
   rule {
     target_label = "instance"
-    replacement  = "tui_cloudflared"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_cloudflared"
+    replacement  = "lachlans-website_cloudflared"
   }
 }
 
@@ -181,17 +186,17 @@ prometheus.remote_write "remote" {
 }
 
 // Accept backend traces and forward them to the shared Tempo endpoint.
-otelcol.receiver.otlp "tui_traces" {
+otelcol.receiver.otlp "lachlans-website_traces" {
   grpc {
     endpoint = "0.0.0.0:4317"
   }
 
   output {
-    traces = [otelcol.processor.batch.tui_traces.input]
+    traces = [otelcol.processor.batch.lachlans-website_traces.input]
   }
 }
 
-otelcol.processor.batch "tui_traces" {
+otelcol.processor.batch "lachlans-website_traces" {
   output {
     traces = [otelcol.exporter.otlp.tempo.input]
   }

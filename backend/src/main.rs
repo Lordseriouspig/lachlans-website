@@ -46,7 +46,16 @@ async fn main() -> Result<()> {
         let provider = SdkTracerProvider::builder()
             .with_resource(
                 opentelemetry_sdk::Resource::builder()
-                    .with_service_name("tui-backend")
+                    .with_service_name("lachlans-website-backend")
+                    .with_attribute(
+                        opentelemetry::KeyValue::new("host.name", env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string())),
+                    )
+                    .with_attribute(
+                        opentelemetry::KeyValue::new(
+                            "deployment.environment",
+                            env::var("APP_ENV").unwrap_or_else(|_| "unknown".to_string()),
+                        ),
+                    )
                     .build(),
             )
             .with_batch_exporter(exporter)
