@@ -29,6 +29,11 @@ prometheus.relabel "host" {
     target_label = "job"
     replacement  = sys.env("INSTANCE")
   }
+
+  rule {
+    target_label = "application"
+    replacement  = "lachlans-website"
+  }
 }
 
 // Discover and scrape Docker containers, including the TUI services.
@@ -59,7 +64,7 @@ prometheus.relabel "containers" {
 
   rule {
     target_label = "job"
-    replacement  = "lachlans-website_containers"
+    replacement  = "lachlans_website_containers"
   }
 
   rule {
@@ -114,7 +119,7 @@ loki.write "remote" {
 }
 
 // Scrape the Rust backend's bearer-protected Prometheus endpoint.
-prometheus.scrape "lachlans-website_backend" {
+prometheus.scrape "lachlans_website_backend" {
   targets = [{
     "__address__" = "backend:4000",
   }]
@@ -127,10 +132,10 @@ prometheus.scrape "lachlans-website_backend" {
     credentials = sys.env("METRICS_TOKEN")
   }
 
-  forward_to = [prometheus.relabel.lachlans-website_backend.receiver]
+  forward_to = [prometheus.relabel.lachlans_website_backend.receiver]
 }
 
-prometheus.relabel "lachlans-website_backend" {
+prometheus.relabel "lachlans_website_backend" {
   forward_to = [prometheus.remote_write.remote.receiver]
 
   rule {
@@ -145,7 +150,7 @@ prometheus.relabel "lachlans-website_backend" {
 
   rule {
     target_label = "job"
-    replacement  = "lachlans-website_backend"
+    replacement  = "lachlans_website_backend"
   }
 }
 
@@ -175,7 +180,7 @@ prometheus.relabel "cloudflared" {
 
   rule {
     target_label = "job"
-    replacement  = "lachlans-website_cloudflared"
+    replacement  = "lachlans_website_cloudflared"
   }
 }
 
@@ -186,17 +191,17 @@ prometheus.remote_write "remote" {
 }
 
 // Accept backend traces and forward them to the shared Tempo endpoint.
-otelcol.receiver.otlp "lachlans-website_traces" {
+otelcol.receiver.otlp "lachlans_website_traces" {
   grpc {
     endpoint = "0.0.0.0:4317"
   }
 
   output {
-    traces = [otelcol.processor.batch.lachlans-website_traces.input]
+    traces = [otelcol.processor.batch.lachlans_website_traces.input]
   }
 }
 
-otelcol.processor.batch "lachlans-website_traces" {
+otelcol.processor.batch "lachlans_website_traces" {
   output {
     traces = [otelcol.exporter.otlp.tempo.input]
   }
