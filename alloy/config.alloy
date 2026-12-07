@@ -115,6 +115,11 @@ loki.source.docker "containers" {
 loki.write "remote" {
   endpoint {
     url = sys.env("ALLOY_LOKI_URL")
+
+    http_headers = {
+      "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")]
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")]
+    }
   }
 }
 
@@ -187,6 +192,11 @@ prometheus.relabel "cloudflared" {
 prometheus.remote_write "remote" {
   endpoint {
     url = sys.env("ALLOY_PROM_URL")
+
+    http_headers = {
+      "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")]
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")]
+    }
   }
 }
 
@@ -210,6 +220,11 @@ otelcol.processor.batch "lachlans_website_traces" {
 otelcol.exporter.otlp "tempo" {
   client {
     endpoint = sys.env("ALLOY_TEMPO_URL")
+
+    http_headers = {
+      "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")]
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")]
+    }
 
     tls {
       insecure = true
