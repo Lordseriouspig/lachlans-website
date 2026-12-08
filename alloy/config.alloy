@@ -118,7 +118,7 @@ loki.write "remote" {
 
     http_headers = {
       "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")],
-      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")]
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")],
     }
   }
 }
@@ -195,7 +195,7 @@ prometheus.remote_write "remote" {
 
     http_headers = {
       "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")],
-      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")]
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")],
     }
   }
 }
@@ -223,7 +223,7 @@ otelcol.exporter.otlp "tempo" {
 
     http_headers = {
       "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")],
-      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")]
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")],
     }
 
     tls {
