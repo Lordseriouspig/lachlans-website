@@ -66,7 +66,6 @@ pub async fn req_logger(
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let route = http_route_template(method.as_str(), &path);
-    // nginx sets X-Real-IP from CF-Connecting-IP; fall back to the socket peer.
     let client_ip = req
         .headers()
         .get("x-real-ip")
@@ -154,12 +153,62 @@ pub async fn start_server(sessions: SharedSessions) -> Result<()> {
         .layer(from_fn(req_logger));
     let listener = tokio::net::TcpListener::bind("0.0.0.0:4000").await?;
     tracing::info!(address = %listener.local_addr()?, "Server listening!!");
-    axum::serve(
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let graceful_rx = shutdown_rx.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(async move {
+        let mut signal_rx = graceful_rx;
+        signal_rx.changed().await.ok();
+    });
+
+    let mut deadline_rx = shutdown_rx;
+    let deadline = async {
+        deadline_rx.changed().await.ok();
+        tokio::time::sleep(DRAIN_TIMEOUT).await;
+    };
+
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    tokio::select! {
+        result = server => result?,
+        _ = deadline => {
+            tracing::warn!(
+                drain_secs = DRAIN_TIMEOUT.as_secs(),
+                "Shutdown drain timed out; cutting remaining connections"
+            );
+        }
+    }
     Ok(())
+}
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    let signal = async {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => tracing::info!(signal = "SIGINT", "Shutdown signal received"),
+            _ = sigterm.recv() => tracing::info!(signal = "SIGTERM", "Shutdown signal received"),
+        }
+    };
+    #[cfg(not(unix))]
+    let signal = async {
+        tokio::signal::ctrl_c().await.ok();
+        tracing::info!(signal = "SIGINT", "Shutdown signal received");
+    };
+
+    signal.await;
 }
 
 async fn health_handler() -> (StatusCode, Json<serde_json::Value>) {
