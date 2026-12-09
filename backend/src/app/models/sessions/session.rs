@@ -34,6 +34,7 @@ pub struct Session {
     pub input_rx: mpsc::UnboundedReceiver<ClientInput>,
 
     pub api_state: SharedApiState,
+    pub poller_task: tokio::task::JoinHandle<()>,
 }
 
 pub struct SessionHandle {
@@ -59,7 +60,7 @@ impl Session {
             api_key: env::var("HACKATIME_STATS_API_KEY").ok(),
         };
 
-        tokio::spawn(
+        let poller_task = tokio::spawn(
             async move {
                 spawn_poller(api_state_poller, api_client, stats_cfg).await;
             }
@@ -78,6 +79,7 @@ impl Session {
             input_rx,
             output_tx: output_tx.clone(),
             api_state,
+            poller_task,
         };
 
         let handle = SessionHandle {

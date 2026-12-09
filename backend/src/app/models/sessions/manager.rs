@@ -34,6 +34,7 @@ impl SessionManager {
     pub fn create_session(&mut self, shared: SharedSessions) -> Uuid {
         let id = Uuid::new_v4();
         let (session, handle) = Session::new(id);
+        let poller_abort = session.poller_task.abort_handle();
 
         tracing::info!(%id, "Creating session");
         self.sessions.insert(id, handle);
@@ -44,6 +45,9 @@ impl SessionManager {
                     tracing::error!(%err, "Session exited with error")
                 };
                 tracing::info!("Destroying session");
+
+                // The stats poller loops forever; stop it with the session.
+                poller_abort.abort();
 
                 let mut sessions = shared.write().await;
                 sessions.destroy_session(&id);
