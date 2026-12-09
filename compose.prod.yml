@@ -108,8 +108,8 @@ services:
       ALLOY_TEMPO_URL: ${ALLOY_TEMPO_URL:?Set ALLOY_TEMPO_URL in .env}
       METRICS_TOKEN: ${METRICS_TOKEN:?Set METRICS_TOKEN in .env}
       INSTANCE: ${INSTANCE:-pi5}
-      CF_ACCESS_CLIENT_ID: ${CF_ACCESS_CLIENT_ID:?Set CF_ACCESS_CLIENT_ID in .env}
-      CF_ACCESS_CLIENT_SECRET: ${CF_ACCESS_CLIENT_SECRET:?Set CF_ACCESS_CLIENT_SECRET in .env}
+      CF_ACCESS_CLIENT_ID: ${CF_ACCESS_CLIENT_ID:-}
+      CF_ACCESS_CLIENT_SECRET: ${CF_ACCESS_CLIENT_SECRET:-}
     volumes:
       - alloy_data:/var/lib/alloy/data
       - /var/run/docker.sock:/var/run/docker.sock:ro

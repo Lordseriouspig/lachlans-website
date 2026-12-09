@@ -20,10 +20,16 @@ use crate::app::models::state::App;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub enum ServerMessage {
+    TerminalFrame(Vec<u8>),
+    OpenUrl(&'static str),
+}
+
 pub struct Session {
     pub id: Uuid,
     pub app: App,
-    pub output_tx: broadcast::Sender<Vec<u8>>,
+    pub output_tx: broadcast::Sender<ServerMessage>,
 
     pub input_tx: mpsc::UnboundedSender<ClientInput>,
     pub input_rx: mpsc::UnboundedReceiver<ClientInput>,
@@ -32,7 +38,7 @@ pub struct Session {
 pub struct SessionHandle {
     pub id: Uuid,
     pub input_tx: mpsc::UnboundedSender<ClientInput>,
-    pub output_tx: broadcast::Sender<Vec<u8>>,
+    pub output_tx: broadcast::Sender<ServerMessage>,
 }
 
 impl Session {

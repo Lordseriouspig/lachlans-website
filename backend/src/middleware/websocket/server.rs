@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 use crate::app::models::client_event::{ClientInput, ClientKey, WireInput};
+use crate::app::models::sessions::session::ServerMessage;
 use crate::app::models::sessions::shared_sessions::SharedSessions;
 use crate::metrics::{
     SESSIONS_CREATED_TOTAL, WEBSOCKET_CONNECTIONS_ACTIVE, WEBSOCKET_CONNECTIONS_TOTAL,
@@ -281,7 +282,7 @@ async fn ws_handler(
 
 async fn handle_socket(
     mut socket: WebSocket,
-    mut rx: broadcast::Receiver<Vec<u8>>,
+    mut rx: broadcast::Receiver<ServerMessage>,
     tx: UnboundedSender<ClientInput>,
 ) {
     let connection_started = Instant::now();
@@ -294,7 +295,7 @@ async fn handle_socket(
             // tx to client
             result = rx.recv() => {
                 match result {
-                    Ok(bytes) => {
+                    Ok(ServerMessage::TerminalFrame(bytes)) => {
                         tracing::trace!(
                             message_length = bytes.len(),
                             direction = "outbound",
@@ -306,6 +307,17 @@ async fn handle_socket(
                             break;
                         }
                         WEBSOCKET_MESSAGES_OUT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(ServerMessage::OpenUrl(url)) => {
+                        let message = serde_json::json!({
+                            "type": "open_url",
+                            "data": { "url": url },
+                        });
+                        if let Err(e) = socket.send(Message::Text(message.to_string().into())).await {
+                            tracing::warn!(error = %e, "Error sending open URL message");
+                            close_reason = "send_error";
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         WEBSOCKET_LAGGED_MESSAGES.fetch_add(n, Ordering::Relaxed);

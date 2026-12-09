@@ -102,7 +102,25 @@ if (mobile_ack) {
             ws.send(msg);
         };
 
-        ws.onmessage = async (event) => {
+        ws.onmessage = (event) => {
+            if (typeof event.data === "string") {
+                try {
+                    const message = JSON.parse(event.data) as {
+                        type?: string;
+                        data?: {url?: string};
+                    };
+                    const url = message.data?.url;
+                    if (message.type === "open_url" && typeof url === "string") {
+                        const target = new URL(url);
+                        if (target.protocol === "https:" || target.protocol === "mailto:") {
+                            window.open(target.href, '_blank', 'noopener,noreferrer');
+                        }
+                    }
+                } catch (error) {
+                    console.warn("Ignoring invalid server control message", error);
+                }
+                return;
+            }
             const data = new Uint8Array(event.data);
             console.debug(`Received message from server: ${data.length}`);
             term.write(data);

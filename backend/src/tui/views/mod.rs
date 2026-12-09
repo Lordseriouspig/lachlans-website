@@ -17,3 +17,4 @@
 
 pub mod about_this_site;
 pub mod home;
+pub mod contact;

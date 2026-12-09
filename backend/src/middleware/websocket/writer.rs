@@ -15,11 +15,12 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+use crate::app::models::sessions::session::ServerMessage;
 use std::io::{self, Write};
 use tokio::sync::broadcast;
 
 pub struct WsWriter {
-    pub tx: broadcast::Sender<Vec<u8>>,
+    pub tx: broadcast::Sender<ServerMessage>,
     pub buffer: Vec<u8>,
 }
 
@@ -39,7 +40,7 @@ impl Write for WsWriter {
                 return Ok(()); // drops frames that is just spammed for no reason and I cant be bothered to figure out why. its only really needed for consoles anyways
             }
             tracing::trace!(len = frame.len(), "flushing frame");
-            let _ = self.tx.send(frame);
+            let _ = self.tx.send(ServerMessage::TerminalFrame(frame));
         }
         Ok(())
     }

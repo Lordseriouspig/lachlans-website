@@ -24,7 +24,7 @@ pub enum ClientInput {
     Ready,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum ClientKey {
     Char(char),
     Enter,
