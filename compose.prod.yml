@@ -9,6 +9,7 @@ services:
     environment:
       RUST_LOG: ${RUST_LOG:-info}
       APP_ENV: production
+      INSTANCE: ${INSTANCE:-pi5}
       HACKATIME_USERNAME: ${HACKATIME_USERNAME:-}
       HACKATIME_URL: ${HACKATIME_URL:-https://hackatime.hackclub.com}
       HACKATIME_STATS_API_KEY: ${HACKATIME_STATS_API_KEY:-}
@@ -16,6 +17,9 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
     expose:
       - "4000"
+    depends_on:
+      alloy:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "/app/healthcheck"]
       interval: 30s
@@ -101,6 +105,9 @@ services:
       ALLOY_PROM_URL: ${ALLOY_PROM_URL:?Set ALLOY_PROM_URL in .env}
       ALLOY_TEMPO_URL: ${ALLOY_TEMPO_URL:?Set ALLOY_TEMPO_URL in .env}
       METRICS_TOKEN: ${METRICS_TOKEN:?Set METRICS_TOKEN in .env}
+      INSTANCE: ${INSTANCE:-pi5}
+      CF_ACCESS_CLIENT_ID: ${CF_ACCESS_CLIENT_ID:?Set CF_ACCESS_CLIENT_ID in .env}
+      CF_ACCESS_CLIENT_SECRET: ${CF_ACCESS_CLIENT_SECRET:?Set CF_ACCESS_CLIENT_SECRET in .env}
     volumes:
       - alloy_data:/var/lib/alloy/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -114,8 +121,6 @@ services:
     labels:
       com.lordseriouspig.application: lachlans-website
       com.lordseriouspig.component: alloy
-    profiles:
-      - alloy
 
   tor:
     image: ghcr.io/lordseriouspig/lachlans-website-tor:production

@@ -16,6 +16,7 @@
  */
 
 pub mod app;
+pub mod metrics;
 pub mod middleware;
 pub mod tui;
 
@@ -41,6 +42,27 @@ async fn main() -> Result<()> {
 
     color_eyre::install()?;
 
+    // log panics
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|payload| (*payload).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        let location = info
+            .location()
+            .map(|location| location.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        tracing::error!(
+            panic_message = %message,
+            panic_location = %location,
+            "Panic caught"
+        );
+        default_hook(info);
+    }));
+
     let tracer_provider = if let Ok(endpoint) = env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_tonic()
@@ -50,15 +72,22 @@ async fn main() -> Result<()> {
             .with_resource(
                 opentelemetry_sdk::Resource::builder()
                     .with_service_name("lachlans-website-backend")
-                    .with_attribute(
-                        opentelemetry::KeyValue::new("host.name", env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string())),
-                    )
-                    .with_attribute(
-                        opentelemetry::KeyValue::new(
-                            "deployment.environment",
-                            env::var("APP_ENV").unwrap_or_else(|_| "unknown".to_string()),
-                        ),
-                    )
+                    .with_attribute(opentelemetry::KeyValue::new(
+                        "host.name",
+                        env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
+                    ))
+                    .with_attribute(opentelemetry::KeyValue::new(
+                        "service.instance.id",
+                        env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
+                    ))
+                    .with_attribute(opentelemetry::KeyValue::new(
+                        "service.version",
+                        env!("CARGO_PKG_VERSION"),
+                    ))
+                    .with_attribute(opentelemetry::KeyValue::new(
+                        "deployment.environment",
+                        env::var("APP_ENV").unwrap_or_else(|_| "unknown".to_string()),
+                    ))
                     .build(),
             )
             .with_batch_exporter(exporter)
@@ -103,12 +132,34 @@ async fn main() -> Result<()> {
         SessionManager::new(api_state.clone()),
     ));
 
-    start_server(sessions).await?;
+    // graceful shutdown on exit
+    #[cfg(unix)]
+    let shutdown = async {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => tracing::info!(signal = "SIGINT", "Shutdown signal received"),
+            _ = sigterm.recv() => tracing::info!(signal = "SIGTERM", "Shutdown signal received"),
+        }
+    };
+    #[cfg(not(unix))]
+    let shutdown = async {
+        tokio::signal::ctrl_c().await.ok();
+        tracing::info!(signal = "SIGINT", "Shutdown signal received");
+    };
+
+    tokio::select! {
+        result = start_server(sessions) => result?,
+        _ = shutdown => {}
+    }
 
     poller.abort();
 
     if let Some(provider) = tracer_provider {
-        provider.shutdown()?;
+        if let Err(err) = provider.shutdown() {
+            tracing::error!(error = ?err, "Failed to flush telemetry on shutdown");
+        }
     }
 
     Ok(())
