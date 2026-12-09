@@ -132,35 +132,18 @@ async fn main() -> Result<()> {
         SessionManager::new(api_state.clone()),
     ));
 
-    // graceful shutdown on exit
-    #[cfg(unix)]
-    let shutdown = async {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => tracing::info!(signal = "SIGINT", "Shutdown signal received"),
-            _ = sigterm.recv() => tracing::info!(signal = "SIGTERM", "Shutdown signal received"),
-        }
-    };
-    #[cfg(not(unix))]
-    let shutdown = async {
-        tokio::signal::ctrl_c().await.ok();
-        tracing::info!(signal = "SIGINT", "Shutdown signal received");
-    };
-
-    tokio::select! {
-        result = start_server(sessions) => result?,
-        _ = shutdown => {}
-    }
+    let server_result = start_server(sessions).await;
 
     poller.abort();
+    let _ = poller.await;
 
     if let Some(provider) = tracer_provider {
         if let Err(err) = provider.shutdown() {
             tracing::error!(error = ?err, "Failed to flush telemetry on shutdown");
         }
     }
+
+    server_result?;
 
     Ok(())
 }

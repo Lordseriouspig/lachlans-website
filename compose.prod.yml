@@ -6,6 +6,8 @@ services:
     pull_policy: always
     restart: unless-stopped
     init: true
+    # Headroom for the backend's bounded shutdown drain (8s) plus trace flush.
+    stop_grace_period: 15s
     environment:
       RUST_LOG: ${RUST_LOG:-info}
       APP_ENV: production
