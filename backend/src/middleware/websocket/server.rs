@@ -14,10 +14,14 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
-use std::env;
 use crate::app::models::client_event::{ClientInput, ClientKey, WireInput};
 use crate::app::models::sessions::session::ServerMessage;
 use crate::app::models::sessions::shared_sessions::SharedSessions;
+use crate::metrics::{
+    SESSIONS_CREATED_TOTAL, WEBSOCKET_CONNECTIONS_ACTIVE, WEBSOCKET_CONNECTIONS_TOTAL,
+    WEBSOCKET_LAGGED_MESSAGES, WEBSOCKET_MESSAGES_IN, WEBSOCKET_MESSAGES_OUT, record_http_request,
+    record_websocket_close,
+};
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 use axum::http::header::AUTHORIZATION;
@@ -35,20 +39,18 @@ use axum::{
 use axum_governor::{GovernorConfigBuilder, GovernorLayer, Quota, extractor::SmartIp, nz};
 use color_eyre::Result;
 use ipnet::IpNet;
+use opentelemetry::trace::{Status as OtelStatus, TraceContextExt};
 use serde::Serialize;
+use std::env;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::timeout;
-use tracing::{Instrument, info_span};
+use tracing::{Instrument, Span, info_span};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
-
-static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static HTTP_REQUEST_DURATION_MICROSECONDS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static SESSIONS_CREATED_TOTAL: AtomicU64 = AtomicU64::new(0);
-static WEBSOCKET_CONNECTIONS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 struct CreateSessionResponse {
@@ -60,40 +62,74 @@ pub async fn req_logger(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let ip = addr.ip();
-
-    let ua = req
-        .headers()
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown");
-
-    tracing::info!(
-        ip = %ip,
-        user_agent = %ua,
-        method = %req.method(),
-        uri = %req.uri(),
-        "request received"
-    );
-
+    let _peer = addr;
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let span = tracing::info_span!("http.request", method = %method, path = %path);
-    let response = next.run(req).instrument(span).await;
-    let elapsed = started.elapsed();
-    HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
-    HTTP_REQUEST_DURATION_MICROSECONDS_TOTAL
-        .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-    tracing::info!(
-        ip = %ip,
+    let route = http_route_template(method.as_str(), &path);
+    let client_ip = req
+        .headers()
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| addr.ip().to_string());
+    let span = tracing::info_span!(
+        "http.request",
+        "otel.kind" = "Server",
         method = %method,
-        path = %path,
-        status = response.status().as_u16(),
-        duration_ms = elapsed.as_secs_f64() * 1000.0,
-        "request completed"
+        route,
+        client_ip = tracing::field::Empty,
+        status_code = tracing::field::Empty,
+        duration_ms = tracing::field::Empty,
+        error = tracing::field::Empty
     );
+    let response = next.run(req).instrument(span.clone()).await;
+    let elapsed = started.elapsed();
+    let status = response.status().as_u16();
+    span.record("client_ip", client_ip.as_str());
+    // /api/metrics is Alloy's own scrape target; counting it would add one
+    // constant-duration sample every 15s to the request metrics.
+    if route != "/api/metrics" {
+        record_http_request(route, elapsed, status);
+    }
+    span.record("status_code", status);
+    span.record("duration_ms", elapsed.as_secs_f64() * 1000.0);
+    span.record("error", status >= 500);
+    if status >= 500 {
+        span.set_status(OtelStatus::error(format!("HTTP {status} response")));
+    }
+    let context = span.context();
+    let span_ref = context.span();
+    let span_context = span_ref.span_context();
+    let trace_id = span_context
+        .is_valid()
+        .then(|| span_context.trace_id().to_string());
+    let span_id = span_context
+        .is_valid()
+        .then(|| span_context.span_id().to_string());
+    span.in_scope(|| {
+        tracing::info!(
+            method = %method,
+            route,
+            status,
+            client_ip = %client_ip,
+            trace_id = trace_id.as_deref().unwrap_or(""),
+            span_id = span_id.as_deref().unwrap_or(""),
+            duration_ms = elapsed.as_secs_f64() * 1000.0,
+            "request completed"
+        );
+    });
     response
+}
+
+fn http_route_template(method: &str, path: &str) -> &'static str {
+    match (method, path) {
+        ("GET", "/health") => "/health",
+        ("GET", "/api/metrics") => "/api/metrics",
+        ("POST", "/api/session") => "/api/session",
+        ("GET", path) if path.starts_with("/api/ws/") => "/api/ws/{id}",
+        _ => "/unmatched",
+    }
 }
 
 pub async fn start_server(sessions: SharedSessions) -> Result<()> {
@@ -102,30 +138,78 @@ pub async fn start_server(sessions: SharedSessions) -> Result<()> {
         _ => vec!["172.20.0.0/16".parse::<IpNet>()?], // Fail secure
     };
     let cfg = GovernorConfigBuilder::default()
-        .with_extractor(
-            SmartIp::new().with_trusted_proxies(trusted_proxies),
-        )
+        .with_extractor(SmartIp::new().with_trusted_proxies(trusted_proxies))
         .expect_connect_info()
         .quota_default(Quota::requests_per_minute(nz!(10u32)))
         .finish()?;
     let api = Router::new()
         .route("/session", post(create_session))
         .route("/ws/{id}", get(ws_handler))
-        .route("/metrics", get(metrics_handler))
         .layer(GovernorLayer::new(cfg));
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/api/metrics", get(metrics_handler))
         .nest("/api", api)
         .with_state(sessions)
         .layer(from_fn(req_logger));
     let listener = tokio::net::TcpListener::bind("0.0.0.0:4000").await?;
     tracing::info!(address = %listener.local_addr()?, "Server listening!!");
-    axum::serve(
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let graceful_rx = shutdown_rx.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(async move {
+        let mut signal_rx = graceful_rx;
+        signal_rx.changed().await.ok();
+    });
+
+    let mut deadline_rx = shutdown_rx;
+    let deadline = async {
+        deadline_rx.changed().await.ok();
+        tokio::time::sleep(DRAIN_TIMEOUT).await;
+    };
+
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    tokio::select! {
+        result = server => result?,
+        _ = deadline => {
+            tracing::warn!(
+                drain_secs = DRAIN_TIMEOUT.as_secs(),
+                "Shutdown drain timed out; cutting remaining connections"
+            );
+        }
+    }
     Ok(())
+}
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    let signal = async {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => tracing::info!(signal = "SIGINT", "Shutdown signal received"),
+            _ = sigterm.recv() => tracing::info!(signal = "SIGTERM", "Shutdown signal received"),
+        }
+    };
+    #[cfg(not(unix))]
+    let signal = async {
+        tokio::signal::ctrl_c().await.ok();
+        tracing::info!(signal = "SIGINT", "Shutdown signal received");
+    };
+
+    signal.await;
 }
 
 async fn health_handler() -> (StatusCode, Json<serde_json::Value>) {
@@ -157,20 +241,12 @@ async fn metrics_handler(headers: HeaderMap, State(sessions): State<SharedSessio
     }
 
     let active_sessions = sessions.read().await.len();
-    let body = format!(
-        "# HELP tui_http_requests_total Total HTTP requests handled.\n# TYPE tui_http_requests_total counter\ntui_http_requests_total {}\n# HELP tui_http_request_duration_seconds_sum Total HTTP request time in seconds.\n# TYPE tui_http_request_duration_seconds_sum counter\ntui_http_request_duration_seconds_sum {:.6}\n# HELP tui_sessions_created_total Total TUI sessions created.\n# TYPE tui_sessions_created_total counter\ntui_sessions_created_total {}\n# HELP tui_sessions_active Current TUI sessions.\n# TYPE tui_sessions_active gauge\ntui_sessions_active {}\n# HELP tui_websocket_connections_active Current WebSocket connections.\n# TYPE tui_websocket_connections_active gauge\ntui_websocket_connections_active {}\n",
-        HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed),
-        HTTP_REQUEST_DURATION_MICROSECONDS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-        SESSIONS_CREATED_TOTAL.load(Ordering::Relaxed),
-        active_sessions,
-        WEBSOCKET_CONNECTIONS_ACTIVE.load(Ordering::Relaxed),
-    );
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        body,
+        crate::metrics::render(active_sessions),
     )
         .into_response()
 }
@@ -194,7 +270,12 @@ async fn ws_handler(
     let tx = session.input_tx.clone();
 
     ws.on_upgrade(move |socket| {
-        handle_socket(socket, rx, tx).instrument(info_span!("socket", session_id = %id))
+        handle_socket(socket, rx, tx).instrument(info_span!(
+            "websocket.connection",
+            session_id = %id,
+            duration_ms = tracing::field::Empty,
+            close_reason = tracing::field::Empty
+        ))
     })
     .into_response()
 }
@@ -204,19 +285,28 @@ async fn handle_socket(
     mut rx: broadcast::Receiver<ServerMessage>,
     tx: UnboundedSender<ClientInput>,
 ) {
+    let connection_started = Instant::now();
     WEBSOCKET_CONNECTIONS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    WEBSOCKET_CONNECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
     tracing::debug!("ws upgrade");
+    let close_reason: &str;
     loop {
         tokio::select! {
             // tx to client
             result = rx.recv() => {
                 match result {
                     Ok(ServerMessage::TerminalFrame(bytes)) => {
-                        tracing::trace!(len = bytes.len(), "tx terminal frame");
+                        tracing::trace!(
+                            message_length = bytes.len(),
+                            direction = "outbound",
+                            "WebSocket message"
+                        );
                         if let Err(e) = socket.send(Message::Binary(bytes.into())).await {
                             tracing::warn!(error = %e, "Error sending client message");
+                            close_reason = "send_error";
                             break;
                         }
+                        WEBSOCKET_MESSAGES_OUT.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(ServerMessage::OpenUrl(url)) => {
                         let message = serde_json::json!({
@@ -225,14 +315,17 @@ async fn handle_socket(
                         });
                         if let Err(e) = socket.send(Message::Text(message.to_string().into())).await {
                             tracing::warn!(error = %e, "Error sending open URL message");
+                            close_reason = "send_error";
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
+                        WEBSOCKET_LAGGED_MESSAGES.fetch_add(n, Ordering::Relaxed);
                         tracing::warn!(messages = n, "Broadcast receiver lagged");
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         tracing::error!("Broadcast channel closed");
+                        close_reason = "broadcast_closed";
                         break;
                     }
                 }
@@ -242,52 +335,107 @@ async fn handle_socket(
             res = timeout(Duration::from_secs(180), socket.recv()) => {
                 match res {
                     Ok(msg) => {
-                        tracing::trace!(msg = ?msg, "rx from client");
                         match msg {
                             Some(Ok(Message::Text(text))) => {
+                                WEBSOCKET_MESSAGES_IN.fetch_add(1, Ordering::Relaxed);
+                                tracing::trace!(
+                                    message_length = text.len(),
+                                    direction = "inbound",
+                                    kind = "text",
+                                    "WebSocket message"
+                                );
                                 let text = text.to_string();
                                 match parse_input(&text) {
                                     Some(input) => {
                                         if let Err(err) = tx.send(input) {
                                             tracing::warn!(%err, "Error forwarding client input");
+                                            close_reason = "input_forward_error";
                                             break;
                                         };
                                     }
 
                                     None => {
-                                        tracing::warn!(message = %text, "Invalid client message");
+                                        tracing::warn!(message_length = text.len(), "Invalid client message");
                                     }
                                 }
                             }
-                            Some(Ok(Message::Binary(_))) => {
+                            Some(Ok(Message::Binary(bytes))) => {
+                                WEBSOCKET_MESSAGES_IN.fetch_add(1, Ordering::Relaxed);
+                                tracing::trace!(
+                                    message_length = bytes.len(),
+                                    direction = "inbound",
+                                    kind = "binary",
+                                    "WebSocket message"
+                                );
                                 tracing::debug!("Ignoring binary message");
                             }
                             Some(Ok(Message::Close(_))) => {
+                                WEBSOCKET_MESSAGES_IN.fetch_add(1, Ordering::Relaxed);
+                                tracing::trace!(
+                                    direction = "inbound",
+                                    kind = "close",
+                                    "WebSocket message"
+                                );
                                 tracing::info!("Client requested close");
+                                close_reason = "client_close";
                                 break;
                             }
                             Some(Err(err)) => {
+                                tracing::trace!(
+                                    direction = "inbound",
+                                    kind = "error",
+                                    "WebSocket message"
+                                );
                                 tracing::warn!(%err, "Websocket error");
+                                close_reason = "socket_error";
                                 break;
                             }
                             None => {
+                                tracing::trace!(
+                                    direction = "inbound",
+                                    kind = "none",
+                                    "WebSocket message"
+                                );
                                 tracing::info!("Websocket stream ended");
+                                close_reason = "stream_ended";
                                 break;
                             }
                             _ => {
+                                tracing::trace!(
+                                    direction = "inbound",
+                                    kind = "unknown",
+                                    "WebSocket message"
+                                );
                                 tracing::debug!("Ignoring unknown websocket message");
                             }
                         }
                     }
                     Err(t) => {
                         tracing::info!(elapsed=%t,"Client timed out after inactivity");
+                        close_reason = "inactivity_timeout";
                         break;
                     }
                 }
             }
         }
     }
-    tracing::debug!("ws disconnect");
+    Span::current().record(
+        "duration_ms",
+        connection_started.elapsed().as_secs_f64() * 1000.0,
+    );
+    Span::current().record("close_reason", close_reason);
+    if matches!(
+        close_reason,
+        "send_error" | "broadcast_closed" | "input_forward_error" | "socket_error"
+    ) {
+        Span::current().set_status(OtelStatus::error(close_reason));
+    }
+    record_websocket_close(close_reason);
+    tracing::info!(
+        duration_ms = connection_started.elapsed().as_secs_f64() * 1000.0,
+        close_reason,
+        "WebSocket connection ended"
+    );
     if let Err(err) = tx.send(ClientInput::Disconnect) {
         tracing::warn!(%err, "Error sending disconnect message");
     };

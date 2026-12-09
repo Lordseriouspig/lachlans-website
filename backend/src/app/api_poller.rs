@@ -16,10 +16,13 @@
  */
 use crate::app::models::api::api_state::SharedApiState;
 use crate::app::models::api::stats::{StatsConf, StatsResp};
+use crate::metrics::record_hackatime_poll;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::{Instrument, info_span};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub async fn spawn_poller(state: SharedApiState, client: reqwest::Client, stats_cfg: StatsConf) {
     tracing::info!("Starting API Poller");
@@ -28,7 +31,8 @@ pub async fn spawn_poller(state: SharedApiState, client: reqwest::Client, stats_
 
     loop {
         interval.tick().await;
-        if let Err(e) = async {
+        let poll = info_span!("hackatime.poll", "peer.service" = "hackatime");
+        let result = async {
             let data = fetch_stats(&client, stats_cfg.clone()).await?;
 
             let mut s = state.write().await;
@@ -37,9 +41,15 @@ pub async fn spawn_poller(state: SharedApiState, client: reqwest::Client, stats_
 
             Ok::<(), color_eyre::Report>(())
         }
-        .await
-        {
-            tracing::warn!(error=?e, "Error fetching stats");
+        .instrument(poll.clone())
+        .await;
+        if let Err(e) = &result {
+            poll.set_status(opentelemetry::trace::Status::error("Hackatime poll failed"));
+            record_hackatime_poll(false);
+            tracing::warn!(parent: &poll, error=?e, "Error fetching stats");
+        } else {
+            record_hackatime_poll(true);
+            tracing::debug!(parent: &poll, "Hackatime poll completed");
         }
     }
 }
@@ -56,6 +66,21 @@ async fn fetch_stats(client: &reqwest::Client, cfg: Arc<StatsConf>) -> Result<St
     } else {
         tracing::debug!("No Hackatime API key provided");
     };
-    let res = req.send().await?;
+    let request_span = info_span!(
+        "hackatime.http.request",
+        "otel.kind" = "Client",
+        method = "GET",
+        "peer.service" = "hackatime",
+        status_code = tracing::field::Empty
+    );
+    let res = req.send().instrument(request_span.clone()).await?;
+    let status = res.status().as_u16();
+    request_span.record("status_code", status);
+    if status >= 500 {
+        request_span.set_status(opentelemetry::trace::Status::error(format!(
+            "HTTP {status}"
+        )));
+    }
+    let res = res.error_for_status()?;
     Ok(res.json::<StatsResp>().await?)
 }

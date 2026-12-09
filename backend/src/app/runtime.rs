@@ -23,6 +23,20 @@ use color_eyre::Result;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
+use std::env;
+use std::time::{Duration, Instant};
+
+/// A session with no connected WebSocket client for this long is reaped;
+/// otherwise sessions created but never visited (e.g. scan traffic hitting
+/// `POST /api/session`) would render and poll Hackatime forever.
+/// Overridable with `SESSION_GRACE_SECS`.
+fn session_grace() -> Duration {
+    env::var("SESSION_GRACE_SECS")
+        .ok()
+        .and_then(|secs| secs.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(300))
+}
 
 impl Session {
     pub async fn run(mut self) -> Result<()> {
@@ -41,6 +55,8 @@ impl Session {
         // Spawn the app
         let mut app = self.app;
 
+        let created = Instant::now();
+        let grace = session_grace();
         loop {
             if app.state == AppState::Quitting {
                 break;
@@ -54,6 +70,13 @@ impl Session {
                     }
                 }
                 _ = tokio::time::sleep(tokio::time::Duration::from_millis(10)) => {
+                    if created.elapsed() >= grace && self.output_tx.receiver_count() == 0 {
+                        tracing::info!(
+                            idle_secs = created.elapsed().as_secs(),
+                            "No WebSocket client connected; reaping session"
+                        );
+                        break;
+                    }
                     if app.state == AppState::NotReady {
                         continue;
                     }

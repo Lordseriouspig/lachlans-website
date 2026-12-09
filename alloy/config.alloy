@@ -22,12 +22,17 @@ prometheus.relabel "host" {
 
   rule {
     target_label = "instance"
-    replacement  = "tui_pi5"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_pi5"
+    replacement  = sys.env("INSTANCE")
+  }
+
+  rule {
+    target_label = "application"
+    replacement  = "lachlans-website"
   }
 }
 
@@ -48,18 +53,23 @@ prometheus.relabel "containers" {
 
   rule {
     source_labels = ["container_label_com_docker_compose_project"]
-    regex         = "tui"
+    regex         = "lachlans-website(-mirror)?"
     action        = "keep"
   }
 
   rule {
     target_label = "instance"
-    replacement  = "tui_pi5"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_containers"
+    replacement  = "lachlans_website_containers"
+  }
+
+  rule {
+    target_label = "application"
+    replacement  = "lachlans-website"
   }
 }
 
@@ -73,7 +83,7 @@ discovery.relabel "docker_logs" {
 
   rule {
     source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
-    regex         = "tui"
+    regex         = "lachlans-website(-mirror)?"
     action        = "keep"
   }
 
@@ -95,8 +105,8 @@ loki.source.docker "containers" {
   relabel_rules = discovery.relabel.docker_logs.rules
 
   labels = {
-    application = "tui",
-    host        = "tui_pi5",
+    application = "lachlans-website",
+    host        = sys.env("INSTANCE"),
   }
 
   forward_to = [loki.write.remote.receiver]
@@ -105,11 +115,16 @@ loki.source.docker "containers" {
 loki.write "remote" {
   endpoint {
     url = sys.env("ALLOY_LOKI_URL")
+
+    http_headers = {
+      "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")],
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")],
+    }
   }
 }
 
 // Scrape the Rust backend's bearer-protected Prometheus endpoint.
-prometheus.scrape "tui_backend" {
+prometheus.scrape "lachlans_website_backend" {
   targets = [{
     "__address__" = "backend:4000",
   }]
@@ -122,25 +137,25 @@ prometheus.scrape "tui_backend" {
     credentials = sys.env("METRICS_TOKEN")
   }
 
-  forward_to = [prometheus.relabel.tui_backend.receiver]
+  forward_to = [prometheus.relabel.lachlans_website_backend.receiver]
 }
 
-prometheus.relabel "tui_backend" {
+prometheus.relabel "lachlans_website_backend" {
   forward_to = [prometheus.remote_write.remote.receiver]
 
   rule {
     target_label = "application"
-    replacement  = "tui"
+    replacement  = "lachlans-website"
   }
 
   rule {
     target_label = "instance"
-    replacement  = "tui_backend"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_backend"
+    replacement  = "lachlans_website_backend"
   }
 }
 
@@ -155,43 +170,75 @@ prometheus.scrape "cloudflared" {
   forward_to      = [prometheus.relabel.cloudflared.receiver]
 }
 
+// Monitor Alloy itself so collection and delivery failures are visible.
+prometheus.scrape "alloy_self" {
+  targets = [{ "__address__" = "127.0.0.1:12345" }]
+
+  scrape_interval = "15s"
+  forward_to      = [prometheus.relabel.alloy_self.receiver]
+}
+
+prometheus.relabel "alloy_self" {
+  forward_to = [prometheus.remote_write.remote.receiver]
+
+  rule {
+    target_label = "application"
+    replacement  = "lachlans-website"
+  }
+
+  rule {
+    target_label = "instance"
+    replacement  = sys.env("INSTANCE")
+  }
+
+  rule {
+    target_label = "job"
+    replacement  = "alloy"
+  }
+}
+
 prometheus.relabel "cloudflared" {
   forward_to = [prometheus.remote_write.remote.receiver]
 
   rule {
     target_label = "application"
-    replacement  = "tui"
+    replacement  = "lachlans-website"
   }
 
   rule {
     target_label = "instance"
-    replacement  = "tui_cloudflared"
+    replacement  = sys.env("INSTANCE")
   }
 
   rule {
     target_label = "job"
-    replacement  = "tui_cloudflared"
+    replacement  = "lachlans_website_cloudflared"
   }
 }
 
 prometheus.remote_write "remote" {
   endpoint {
     url = sys.env("ALLOY_PROM_URL")
+
+    http_headers = {
+      "CF-Access-Client-Id" = [sys.env("CF_ACCESS_CLIENT_ID")],
+      "CF-Access-Client-Secret" = [sys.env("CF_ACCESS_CLIENT_SECRET")],
+    }
   }
 }
 
 // Accept backend traces and forward them to the shared Tempo endpoint.
-otelcol.receiver.otlp "tui_traces" {
+otelcol.receiver.otlp "lachlans_website_traces" {
   grpc {
     endpoint = "0.0.0.0:4317"
   }
 
   output {
-    traces = [otelcol.processor.batch.tui_traces.input]
+    traces = [otelcol.processor.batch.lachlans_website_traces.input]
   }
 }
 
-otelcol.processor.batch "tui_traces" {
+otelcol.processor.batch "lachlans_website_traces" {
   output {
     traces = [otelcol.exporter.otlp.tempo.input]
   }
@@ -201,8 +248,10 @@ otelcol.exporter.otlp "tempo" {
   client {
     endpoint = sys.env("ALLOY_TEMPO_URL")
 
-    tls {
-      insecure = true
+    headers = {
+      "CF-Access-Client-Id"     = sys.env("CF_ACCESS_CLIENT_ID"),
+      "CF-Access-Client-Secret" = sys.env("CF_ACCESS_CLIENT_SECRET"),
     }
+
   }
 }
