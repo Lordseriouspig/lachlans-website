@@ -65,8 +65,9 @@ async fn main() -> Result<()> {
 
     let tracer_provider = if let Ok(endpoint) = env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
-            .with_tonic()
+            .with_http()
             .with_endpoint(endpoint)
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
             .build()?;
         let provider = SdkTracerProvider::builder()
             .with_resource(

@@ -16,7 +16,7 @@ services:
       HACKATIME_URL: ${HACKATIME_URL:-https://hackatime.hackclub.com}
       HACKATIME_STATS_API_KEY: ${HACKATIME_STATS_API_KEY:-}
       METRICS_TOKEN: ${METRICS_TOKEN:?Set METRICS_TOKEN in .env}
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
     expose:
       - "4000"
     depends_on:
