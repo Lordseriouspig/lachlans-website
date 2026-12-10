@@ -244,7 +244,7 @@ otelcol.processor.batch "lachlans_website_traces" {
   }
 }
 
-otelcol.exporter.otlp "tempo" {
+otelcol.exporter.otlphttp "tempo" {
   client {
     endpoint = sys.env("ALLOY_TEMPO_URL")
 
@@ -252,6 +252,5 @@ otelcol.exporter.otlp "tempo" {
       "CF-Access-Client-Id"     = sys.env("CF_ACCESS_CLIENT_ID"),
       "CF-Access-Client-Secret" = sys.env("CF_ACCESS_CLIENT_SECRET"),
     }
-
   }
 }
