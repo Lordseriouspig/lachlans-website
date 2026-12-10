@@ -227,10 +227,10 @@ prometheus.remote_write "remote" {
   }
 }
 
-// Accept backend traces and forward them to the shared Tempo endpoint.
+// Accept backend traces over OTLP/HTTP and forward them to the shared Tempo endpoint.
 otelcol.receiver.otlp "lachlans_website_traces" {
-  grpc {
-    endpoint = "0.0.0.0:4317"
+  http {
+    endpoint = "0.0.0.0:4318"
   }
 
   output {
