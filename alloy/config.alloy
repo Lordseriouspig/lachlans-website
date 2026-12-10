@@ -240,7 +240,7 @@ otelcol.receiver.otlp "lachlans_website_traces" {
 
 otelcol.processor.batch "lachlans_website_traces" {
   output {
-    traces = [otelcol.exporter.otlp.tempo.input]
+    traces = [otelcol.exporter.otlphttp.tempo.input]
   }
 }
 
