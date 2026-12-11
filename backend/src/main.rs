@@ -22,6 +22,7 @@ pub mod tui;
 
 use color_eyre::Result;
 use opentelemetry::global;
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use std::env;
@@ -63,49 +64,70 @@ async fn main() -> Result<()> {
         default_hook(info);
     }));
 
+    // Surface OTel export failures in the logs instead of failing silently.
+    // The sdk emits them through tracing when the "internal-logs" feature is on.
     let tracer_provider = if let Ok(endpoint) = env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
-        let exporter = opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
-            .with_endpoint(format!("{}/v1/traces", endpoint.trim_end_matches('/')))
-            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-            .build()?;
-        let provider = SdkTracerProvider::builder()
-            .with_resource(
-                opentelemetry_sdk::Resource::builder()
-                    .with_service_name("lachlans-website-backend")
-                    .with_attribute(opentelemetry::KeyValue::new(
-                        "host.name",
-                        env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
-                    ))
-                    .with_attribute(opentelemetry::KeyValue::new(
-                        "service.instance.id",
-                        env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
-                    ))
-                    .with_attribute(opentelemetry::KeyValue::new(
-                        "service.version",
-                        env!("CARGO_PKG_VERSION"),
-                    ))
-                    .with_attribute(opentelemetry::KeyValue::new(
-                        "deployment.environment",
-                        env::var("APP_ENV").unwrap_or_else(|_| "unknown".to_string()),
-                    ))
-                    .build(),
-            )
-            .with_batch_exporter(exporter)
-            .build();
-        global::set_tracer_provider(provider.clone());
-        Some(provider)
+        if endpoint.is_empty() {
+            None
+        } else {
+            let exporter = opentelemetry_otlp::SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(endpoint)
+                .build()?;
+            let provider = SdkTracerProvider::builder()
+                .with_resource(
+                    opentelemetry_sdk::Resource::builder()
+                        .with_service_name("lachlans-website-backend")
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            "host.name",
+                            env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
+                        ))
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            "service.instance.id",
+                            env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
+                        ))
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            "service.version",
+                            env!("CARGO_PKG_VERSION"),
+                        ))
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            "deployment.environment",
+                            env::var("APP_ENV").unwrap_or_else(|_| "unknown".to_string()),
+                        ))
+                        .build(),
+                )
+                .with_batch_exporter(exporter)
+                .build();
+            global::set_tracer_provider(provider.clone());
+            Some(provider)
+        }
     } else {
         None
     };
 
-    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::layer::{Layer as _, SubscriberExt};
     use tracing_subscriber::util::SubscriberInitExt;
+
+    let otel_layer = if let Some(provider) = &tracer_provider {
+        // tracing_opentelemetry::layer() constructs with a NoopTracer in 0.34 —
+        // it never consults the global provider — so the real tracer must be
+        // passed explicitly via with_tracer, or nothing is ever exported.
+        tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("lachlans-website-backend"))
+            .with_filter(EnvFilter::new("trace"))
+            .boxed()
+    } else {
+        tracing_opentelemetry::layer()
+            .with_filter(EnvFilter::new("trace"))
+            .boxed()
+    };
 
     tracing_subscriber::registry()
         .with(EnvFilter::from_default_env())
         .with(tracing_subscriber::fmt::layer().json())
-        .with(tracing_opentelemetry::layer())
+        // Export spans at every level regardless of RUST_LOG: log verbosity
+        // should not silently gate trace collection.
+        .with(otel_layer)
         .try_init()?;
 
     tracing::info!(debug=%cfg!(debug_assertions), "Starting!");

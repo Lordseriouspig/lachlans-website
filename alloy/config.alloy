@@ -227,8 +227,14 @@ prometheus.remote_write "remote" {
   }
 }
 
-// Accept backend traces over OTLP/HTTP and forward them to the shared Tempo endpoint.
+// Accept backend traces over OTLP (gRPC 4317 or HTTP 4318) and forward them to
+// the shared Tempo endpoint. NOTE: the shared Tempo only exposes its OTLP gRPC
+// receiver on 4317 — a POST to /v1/traces there answers 415, and 4318 is closed.
 otelcol.receiver.otlp "lachlans_website_traces" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+
   http {
     endpoint = "0.0.0.0:4318"
   }
@@ -240,17 +246,47 @@ otelcol.receiver.otlp "lachlans_website_traces" {
 
 otelcol.processor.batch "lachlans_website_traces" {
   output {
-    traces = [otelcol.exporter.otlphttp.tempo.input]
+    traces = [otelcol.processor.attributes.lachlans_website_traces.input]
   }
 }
 
-otelcol.exporter.otlphttp "tempo" {
+// Stamp application on every span so traces correlate with the Loki logs.
+otelcol.processor.attributes "lachlans_website_traces" {
+  action {
+    key    = "application"
+    value  = "tui"
+    action = "upsert"
+  }
+
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
   client {
     endpoint = sys.env("ALLOY_TEMPO_URL")
+
+    tls {
+      insecure = true
+    }
 
     headers = {
       "CF-Access-Client-Id"     = sys.env("CF_ACCESS_CLIENT_ID"),
       "CF-Access-Client-Secret" = sys.env("CF_ACCESS_CLIENT_SECRET"),
     }
+  }
+
+  // Keep spans when Tempo is briefly unreachable instead of dropping them.
+  sending_queue {
+    enabled    = true
+    queue_size = 8192
+  }
+
+  retry_on_failure {
+    enabled          = true
+    initial_interval = "2s"
+    max_interval     = "1m"
+    max_elapsed_time = "0"
   }
 }

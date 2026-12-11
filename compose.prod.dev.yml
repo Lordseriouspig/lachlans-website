@@ -1,22 +1,27 @@
-name: lachlans-website-
+name: lachlans-website-prod-dev
 
 services:
   backend:
     image: lachlans-website-backend:production-dev
     pull_policy: build
+    build:
+      context: backend
+      dockerfile: Dockerfile
     restart: unless-stopped
     init: true
     # Headroom for the backend's bounded shutdown drain (8s) plus trace flush.
     stop_grace_period: 15s
     environment:
       RUST_LOG: ${RUST_LOG:-info}
-      APP_ENV: production
+      APP_ENV: production-development
       INSTANCE: ${INSTANCE:-pi5}
       HACKATIME_USERNAME: ${HACKATIME_USERNAME:-}
       HACKATIME_URL: ${HACKATIME_URL:-https://hackatime.hackclub.com}
       HACKATIME_STATS_API_KEY: ${HACKATIME_STATS_API_KEY:-}
       METRICS_TOKEN: ${METRICS_TOKEN:?Set METRICS_TOKEN in .env}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+    ports:
+      - "127.0.0.1:4000:4000"
     expose:
       - "4000"
     depends_on:
@@ -37,8 +42,13 @@ services:
   frontend:
     image: lachlans-website-frontend:production-dev
     pull_policy: build
+    build:
+      context: frontend
+      dockerfile: Dockerfile
     restart: unless-stopped
     init: true
+    ports:
+      - "127.0.0.1:80:80"
     expose:
       - "80"
     depends_on:
@@ -64,6 +74,8 @@ services:
     command: ["tunnel", "--metrics", "0.0.0.0:2000", "run"]
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?Set TUNNEL_TOKEN in .env}
+    ports:
+      - "127.0.0.1:2000:2000"
     expose:
       - "2000"
     depends_on:
@@ -77,6 +89,8 @@ services:
       start_period: 15s
     networks:
       - application
+    profiles:
+      - cloudflared
     labels:
       com.lordseriouspig.application: lachlans-website
       com.lordseriouspig.component: cloudflared
@@ -84,6 +98,9 @@ services:
   alloy:
     image: ghcr.io/lordseriouspig/lachlans-website-alloy:production
     pull_policy: build
+    build:
+      context: alloy
+      dockerfile: Dockerfile
     restart: unless-stopped
     init: true
     working_dir: /app
@@ -92,6 +109,10 @@ services:
       - --server.http.listen-addr=0.0.0.0:12345
       - --storage.path=/var/lib/alloy/data
       - /etc/alloy/config.alloy
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:12345:12345"
     expose:
       - "4317"
       - "4318"
@@ -115,7 +136,7 @@ services:
       CF_ACCESS_CLIENT_ID: ${CF_ACCESS_CLIENT_ID:-}
       CF_ACCESS_CLIENT_SECRET: ${CF_ACCESS_CLIENT_SECRET:-}
     volumes:
-      - alloy_data:/var/lib/alloy/data
+      - alloy_data_prod_dev:/var/lib/alloy/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /:/rootfs:ro,rslave
       - /proc:/host/proc:ro
@@ -131,12 +152,15 @@ services:
   tor:
     image: ghcr.io/lordseriouspig/lachlans-website-tor:production
     pull_policy: build
+    build:
+      context: tor
+      dockerfile: Dockerfile
     restart: unless-stopped
     init: true
     depends_on:
       - frontend
     volumes:
-      - tor_data:/var/lib/tor
+      - tor_data_prod_dev:/var/lib/tor
     networks:
       - application
     labels:
@@ -150,8 +174,8 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.20.0.0/16
+        - subnet: 172.30.0.0/16
 
 volumes:
-  alloy_data:
-  tor_data:
+  alloy_data_prod_dev:
+  tor_data_prod_dev:

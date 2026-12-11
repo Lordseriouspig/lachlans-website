@@ -16,7 +16,7 @@ services:
       HACKATIME_URL: ${HACKATIME_URL:-https://hackatime.hackclub.com}
       HACKATIME_STATS_API_KEY: ${HACKATIME_STATS_API_KEY:-}
       METRICS_TOKEN: ${METRICS_TOKEN:?Set METRICS_TOKEN in .env}
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4318
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
     expose:
       - "4000"
     depends_on:
@@ -92,6 +92,10 @@ services:
       - --server.http.listen-addr=0.0.0.0:12345
       - --storage.path=/var/lib/alloy/data
       - /etc/alloy/config.alloy
+    expose:
+      - "4317"
+      - "4318"
+      - "12345"
     healthcheck:
       test:
         - CMD
