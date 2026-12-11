@@ -134,7 +134,7 @@ fn http_route_template(method: &str, path: &str) -> &'static str {
 
 pub async fn start_server(sessions: SharedSessions) -> Result<()> {
     let trusted_proxies: Vec<IpNet> = match env::var("APP_ENV").as_deref() {
-        Ok("development") => vec!["0.0.0.0/0".parse::<IpNet>()?],
+        Ok("development") | Ok("production-development") => vec!["0.0.0.0/0".parse::<IpNet>()?],
         _ => vec!["172.20.0.0/16".parse::<IpNet>()?], // Fail secure
     };
     let cfg = GovernorConfigBuilder::default()
