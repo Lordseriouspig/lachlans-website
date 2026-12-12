@@ -53,7 +53,7 @@ prometheus.relabel "containers" {
 
   rule {
     source_labels = ["container_label_com_docker_compose_project"]
-    regex         = "lachlans-website(-mirror)?"
+    regex         = "lachlans-website.*"
     action        = "keep"
   }
 
@@ -83,7 +83,7 @@ discovery.relabel "docker_logs" {
 
   rule {
     source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
-    regex         = "lachlans-website(-mirror)?"
+    regex         = "lachlans-website.*"
     action        = "keep"
   }
 
@@ -254,22 +254,18 @@ otelcol.processor.batch "lachlans_website_traces" {
 otelcol.processor.attributes "lachlans_website_traces" {
   action {
     key    = "application"
-    value  = "tui"
+    value  = "lachlans-website"
     action = "upsert"
   }
 
   output {
-    traces = [otelcol.exporter.otlp.tempo.input]
+    traces = [otelcol.exporter.otlphttp.tempo.input]
   }
 }
 
-otelcol.exporter.otlp "tempo" {
+otelcol.exporter.otlphttp "tempo" {
   client {
     endpoint = sys.env("ALLOY_TEMPO_URL")
-
-    tls {
-      insecure = true
-    }
 
     headers = {
       "CF-Access-Client-Id"     = sys.env("CF_ACCESS_CLIENT_ID"),
