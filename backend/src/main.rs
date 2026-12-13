@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
     }));
 
     let tracer_provider = if let Ok(endpoint) = env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+<<<<<<< Updated upstream
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_endpoint(format!("{}/v1/traces", endpoint.trim_end_matches('/')))
@@ -95,6 +96,50 @@ async fn main() -> Result<()> {
             .build();
         global::set_tracer_provider(provider.clone());
         Some(provider)
+=======
+        if endpoint.is_empty() {
+            None
+        } else {
+            let exporter = opentelemetry_otlp::SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(endpoint)
+                .build()?;
+            let provider = SdkTracerProvider::builder()
+                .with_resource(
+                    opentelemetry_sdk::Resource::builder()
+                        .with_service_name("lachlans-website-backend")
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            "host.name",
+                            env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
+                        ))
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            "service.instance.id",
+                            env::var("INSTANCE").unwrap_or_else(|_| "unknown".to_string()),
+                        ))
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            // GIT_SHA is injected by CI as a build arg and baked
+                            // in at compile time; falls back to the crate version
+                            // for plain local builds.
+                            "service.version",
+                            match option_env!("GIT_SHA") {
+                                Some(sha) if sha.len() >= 7 => {
+                                    format!("{}+{}", env!("CARGO_PKG_VERSION"), &sha[..7])
+                                }
+                                _ => env!("CARGO_PKG_VERSION").to_string(),
+                            },
+                        ))
+                        .with_attribute(opentelemetry::KeyValue::new(
+                            "deployment.environment",
+                            env::var("APP_ENV").unwrap_or_else(|_| "unknown".to_string()),
+                        ))
+                        .build(),
+                )
+                .with_batch_exporter(exporter)
+                .build();
+            global::set_tracer_provider(provider.clone());
+            Some(provider)
+        }
+>>>>>>> Stashed changes
     } else {
         None
     };

@@ -3,6 +3,7 @@ FROM rust:1.96-bookworm AS builder
 WORKDIR /app
 COPY . .
 
+ARG GIT_SHA=unknown
 RUN cargo build --release --bin backend --bin healthcheck
 
 FROM debian:bookworm-slim AS runtime

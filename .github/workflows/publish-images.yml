@@ -46,6 +46,7 @@ jobs:
             local image="$1"
             local dockerfile="$2"
             local context="$3"
+            shift 3
 
             docker buildx build \
               --platform linux/arm64 \
@@ -53,10 +54,11 @@ jobs:
               --push \
               --tag "ghcr.io/${OWNER}/lachlans-website-${image}:arm64-${GIT_SHA}" \
               --file "$dockerfile" \
+              "$@" \
               "$context"
           }
 
-          build_image backend backend/Dockerfile backend
+          build_image backend backend/Dockerfile backend --build-arg "GIT_SHA=${GIT_SHA}"
           build_image frontend frontend/Dockerfile frontend
           build_image alloy alloy/Dockerfile alloy
           build_image tor tor/Dockerfile tor
@@ -92,6 +94,7 @@ jobs:
             local image="$1"
             local dockerfile="$2"
             local context="$3"
+            shift 3
 
             docker buildx build \
               --platform linux/amd64 \
@@ -99,10 +102,11 @@ jobs:
               --push \
               --tag "ghcr.io/${OWNER}/lachlans-website-${image}:amd64-${GIT_SHA}" \
               --file "$dockerfile" \
+              "$@" \
               "$context"
           }
 
-          build_image backend backend/Dockerfile backend
+          build_image backend backend/Dockerfile backend --build-arg "GIT_SHA=${GIT_SHA}"
           build_image frontend frontend/Dockerfile frontend
           build_image alloy alloy/Dockerfile alloy
           build_image tor tor/Dockerfile tor
