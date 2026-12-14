@@ -5,7 +5,7 @@ COPY . .
 
 RUN cargo build --release --bin backend --bin healthcheck
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:13.8-slim AS runtime
 
 WORKDIR /app
 COPY --from=builder /app/target/release/backend /app/server
