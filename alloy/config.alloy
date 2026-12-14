@@ -227,9 +227,8 @@ prometheus.remote_write "remote" {
   }
 }
 
-// Accept backend traces over OTLP (gRPC 4317 or HTTP 4318) and forward them to
-// the shared Tempo endpoint. NOTE: the shared Tempo only exposes its OTLP gRPC
-// receiver on 4317 — a POST to /v1/traces there answers 415, and 4318 is closed.
+// Accept backend traces over local OTLP/gRPC 4317 (or OTLP/HTTP 4318 for
+// compatibility), then forward them using the Tempo endpoint's OTLP/HTTP API.
 otelcol.receiver.otlp "lachlans_website_traces" {
   grpc {
     endpoint = "0.0.0.0:4317"
