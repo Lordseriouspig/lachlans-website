@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026 Lachlan
+ * Copyright (C) 2026 Lordseriouspig
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as
@@ -15,17 +15,21 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! Process-level counters and the exposition for `GET /api/metrics`.
+//! Process-level counters and exposition for `GET /api/metrics`.
 //!
-//! Counters are plain atomics instead of a metrics crate so the scrape
-//! endpoint stays allocation-free and dependency-light.
+//! Cardinality is deliberately bounded: routes are templates and HTTP status is
+//! represented by class. Recording is cheap and scrape rendering allocates only
+//! its response string. HTTP values are snapshotted together so no scrape can
+//! observe a histogram count without its corresponding buckets.
 //!
 //! this entire file was vibecoded when I asked for evaluation of my logs/metrics/traces, please dont kill me most of the server stuff isnt
 
+use std::fmt::Write as _;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-/// Route templates in exposition order; must match the literals returned by
-/// `http_route_template` in `middleware::websocket::server`.
+/// Route templates in exposition order; must match `http_route_template`.
 const HTTP_ROUTES: [&str; 5] = [
     "/health",
     "/api/metrics",
@@ -33,9 +37,12 @@ const HTTP_ROUTES: [&str; 5] = [
     "/api/ws/{id}",
     "/unmatched",
 ];
+const HTTP_STATUS_CLASSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "other"];
+const HTTP_DURATION_BOUNDS: [f64; 7] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0];
+const HTTP_DURATION_LABELS: [&str; 7] = ["0.005", "0.01", "0.025", "0.05", "0.1", "0.5", "1"];
+const UNMATCHED_ROUTE_INDEX: usize = 4;
 
-/// WebSocket close reasons in exposition order; must match the `close_reason`
-/// values set in `middleware::websocket::server`.
+/// WebSocket close reasons in exposition order; must match values in `server`.
 const WS_CLOSE_REASONS: [&str; 7] = [
     "client_close",
     "stream_ended",
@@ -45,36 +52,28 @@ const WS_CLOSE_REASONS: [&str; 7] = [
     "broadcast_closed",
     "input_forward_error",
 ];
-
-/// Hackatime poll outcomes in exposition order.
 const HACKATIME_OUTCOMES: [&str; 2] = ["ok", "error"];
 
-static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static HTTP_REQUEST_DURATION_MICROSECONDS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static HTTP_RESPONSES: [AtomicU64; 6] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-static HTTP_DURATION_BUCKETS: [AtomicU64; 7] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-static HTTP_REQUESTS_BY_ROUTE: [AtomicU64; 5] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+#[derive(Clone)]
+struct HttpMetrics {
+    requests_by_route: [u64; HTTP_ROUTES.len()],
+    duration_microseconds_by_route: [u64; HTTP_ROUTES.len()],
+    responses_by_route_and_class: [[u64; HTTP_STATUS_CLASSES.len()]; HTTP_ROUTES.len()],
+    duration_buckets_by_route: [[u64; HTTP_DURATION_BOUNDS.len()]; HTTP_ROUTES.len()],
+}
+
+impl HttpMetrics {
+    const fn new() -> Self {
+        Self {
+            requests_by_route: [0; HTTP_ROUTES.len()],
+            duration_microseconds_by_route: [0; HTTP_ROUTES.len()],
+            responses_by_route_and_class: [[0; HTTP_STATUS_CLASSES.len()]; HTTP_ROUTES.len()],
+            duration_buckets_by_route: [[0; HTTP_DURATION_BOUNDS.len()]; HTTP_ROUTES.len()],
+        }
+    }
+}
+
+static HTTP_METRICS: Mutex<HttpMetrics> = Mutex::new(HttpMetrics::new());
 static WS_CLOSE_COUNTS: [AtomicU64; 7] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -86,7 +85,6 @@ static WS_CLOSE_COUNTS: [AtomicU64; 7] = [
 ];
 static HACKATIME_POLL_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-// Counters read directly by `middleware::websocket::server`.
 pub(crate) static SESSIONS_CREATED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static WEBSOCKET_CONNECTIONS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static WEBSOCKET_CONNECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -98,53 +96,61 @@ fn http_route_index(route: &str) -> usize {
     HTTP_ROUTES
         .iter()
         .position(|candidate| *candidate == route)
-        .unwrap_or(4)
+        .unwrap_or(UNMATCHED_ROUTE_INDEX)
 }
 
-/// Record one served HTTP request. Not called for the `/api/metrics` scrape
-/// itself so Alloy's periodic polling does not add constant-duration samples
-/// to the request metrics.
-pub(crate) fn record_http_request(route: &str, duration: std::time::Duration, status: u16) {
-    HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
-    HTTP_REQUEST_DURATION_MICROSECONDS_TOTAL
-        .fetch_add(duration.as_micros() as u64, Ordering::Relaxed);
+fn http_status_class_index(status: u16) -> usize {
+    (status / 100)
+        .checked_sub(1)
+        .filter(|index| *index < 5)
+        .unwrap_or(5) as usize
+}
 
-    let response_class = (status / 100).saturating_sub(1).min(5) as usize;
-    HTTP_RESPONSES[response_class].fetch_add(1, Ordering::Relaxed);
-
+/// Record one served HTTP request. `/api/metrics` is skipped by the caller so
+/// Alloy's periodic polling does not add constant-duration samples.
+pub(crate) fn record_http_request(route: &str, duration: Duration, status: u16) {
+    let route_index = http_route_index(route);
+    let class_index = http_status_class_index(status);
     let seconds = duration.as_secs_f64();
-    for (i, bound) in [0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0]
-        .iter()
-        .enumerate()
-        .rev()
-    {
+    let mut metrics = HTTP_METRICS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    metrics.requests_by_route[route_index] =
+        metrics.requests_by_route[route_index].saturating_add(1);
+    metrics.responses_by_route_and_class[route_index][class_index] =
+        metrics.responses_by_route_and_class[route_index][class_index].saturating_add(1);
+    metrics.duration_microseconds_by_route[route_index] = metrics.duration_microseconds_by_route
+        [route_index]
+        .saturating_add(duration.as_micros().min(u64::MAX as u128) as u64);
+    for (index, bound) in HTTP_DURATION_BOUNDS.iter().enumerate() {
         if seconds <= *bound {
-            HTTP_DURATION_BUCKETS[i].fetch_add(1, Ordering::Relaxed);
+            metrics.duration_buckets_by_route[route_index][index] =
+                metrics.duration_buckets_by_route[route_index][index].saturating_add(1);
         }
     }
-
-    HTTP_REQUESTS_BY_ROUTE[http_route_index(route)].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Record why a WebSocket connection ended.
 pub(crate) fn record_websocket_close(reason: &str) {
-    if let Some(i) = WS_CLOSE_REASONS
+    if let Some(index) = WS_CLOSE_REASONS
         .iter()
         .position(|candidate| *candidate == reason)
     {
-        WS_CLOSE_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+        WS_CLOSE_COUNTS[index].fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Record the outcome of one Hackatime stats poll.
 pub(crate) fn record_hackatime_poll(ok: bool) {
     HACKATIME_POLL_COUNTS[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Render the Prometheus text exposition. `active_sessions` comes from the
-/// live session map; everything else is maintained by the `record_*`
-/// functions and the WebSocket handlers.
+/// Render Prometheus text exposition. Live session count comes from the map;
+/// HTTP counters are copied as one coherent snapshot.
 pub(crate) fn render(active_sessions: usize) -> String {
+    let http = HTTP_METRICS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let mut body = format!(
         "# HELP backend_sessions_created_total Total sessions created.\n# TYPE backend_sessions_created_total counter\nbackend_sessions_created_total {}\n# HELP backend_sessions_active Current sessions.\n# TYPE backend_sessions_active gauge\nbackend_sessions_active {}\n# HELP backend_websocket_connections_active Current WebSocket connections.\n# TYPE backend_websocket_connections_active gauge\nbackend_websocket_connections_active {}\n# HELP backend_websocket_connections_total Total WebSocket connections established.\n# TYPE backend_websocket_connections_total counter\nbackend_websocket_connections_total {}\n# HELP backend_websocket_messages_total WebSocket messages handled by direction.\n# TYPE backend_websocket_messages_total counter\nbackend_websocket_messages_total{{direction=\"inbound\"}} {}\nbackend_websocket_messages_total{{direction=\"outbound\"}} {}\n# HELP backend_websocket_lagged_messages_total Messages missed by lagging WebSocket broadcast receivers.\n# TYPE backend_websocket_lagged_messages_total counter\nbackend_websocket_lagged_messages_total {}\n",
         SESSIONS_CREATED_TOTAL.load(Ordering::Relaxed),
@@ -157,52 +163,137 @@ pub(crate) fn render(active_sessions: usize) -> String {
     );
 
     body.push_str("# HELP backend_http_requests_total Total HTTP requests handled.\n# TYPE backend_http_requests_total counter\n");
-    for (i, route) in HTTP_ROUTES.iter().enumerate() {
-        body.push_str(&format!(
-            "backend_http_requests_total{{route=\"{route}\"}} {}\n",
-            HTTP_REQUESTS_BY_ROUTE[i].load(Ordering::Relaxed)
-        ));
+    for (route, count) in HTTP_ROUTES.iter().zip(http.requests_by_route) {
+        writeln!(
+            body,
+            "backend_http_requests_total{{route=\"{route}\"}} {count}"
+        )
+        .expect("writing metrics to a string cannot fail");
     }
 
-    body.push_str("# HELP backend_http_responses_total HTTP responses by status class.\n# TYPE backend_http_responses_total counter\n");
-    for (i, class) in ["1xx", "2xx", "3xx", "4xx", "5xx", "other"].iter().enumerate() {
-        body.push_str(&format!(
-            "backend_http_responses_total{{status_class=\"{class}\"}} {}\n",
-            HTTP_RESPONSES[i].load(Ordering::Relaxed)
-        ));
+    body.push_str("# HELP backend_http_responses_total HTTP responses by route and status class.\n# TYPE backend_http_responses_total counter\n");
+    for (route_index, route) in HTTP_ROUTES.iter().enumerate() {
+        for (class_index, class) in HTTP_STATUS_CLASSES.iter().enumerate() {
+            let count = http.responses_by_route_and_class[route_index][class_index];
+            writeln!(
+                body,
+                "backend_http_responses_total{{route=\"{route}\",status_class=\"{class}\"}} {count}"
+            )
+            .expect("writing metrics to a string cannot fail");
+        }
     }
 
-    body.push_str("# HELP backend_http_request_duration_seconds HTTP request duration.\n# TYPE backend_http_request_duration_seconds histogram\n");
-    for (i, bound) in ["0.005", "0.01", "0.025", "0.05", "0.1", "0.5", "1"]
-        .iter()
-        .enumerate()
-    {
-        body.push_str(&format!(
-            "backend_http_request_duration_seconds_bucket{{le=\"{bound}\"}} {}\n",
-            HTTP_DURATION_BUCKETS[i].load(Ordering::Relaxed)
-        ));
+    body.push_str("# HELP backend_http_request_duration_seconds HTTP request duration by route.\n# TYPE backend_http_request_duration_seconds histogram\n");
+    for (route_index, route) in HTTP_ROUTES.iter().enumerate() {
+        for (bucket_index, bound) in HTTP_DURATION_LABELS.iter().enumerate() {
+            let count = http.duration_buckets_by_route[route_index][bucket_index];
+            writeln!(
+                body,
+                "backend_http_request_duration_seconds_bucket{{route=\"{route}\",le=\"{bound}\"}} {count}"
+            )
+                .expect("writing metrics to a string cannot fail");
+        }
+        let total = http.requests_by_route[route_index];
+        let sum = http.duration_microseconds_by_route[route_index] as f64 / 1_000_000.0;
+        writeln!(
+            body,
+            "backend_http_request_duration_seconds_bucket{{route=\"{route}\",le=\"+Inf\"}} {total}"
+        )
+        .expect("writing metrics to a string cannot fail");
+        writeln!(
+            body,
+            "backend_http_request_duration_seconds_count{{route=\"{route}\"}} {total}"
+        )
+        .expect("writing metrics to a string cannot fail");
+        writeln!(
+            body,
+            "backend_http_request_duration_seconds_sum{{route=\"{route}\"}} {sum:.6}"
+        )
+        .expect("writing metrics to a string cannot fail");
     }
-    let total = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
-    body.push_str(&format!(
-        "backend_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {total}\nbackend_http_request_duration_seconds_count {total}\nbackend_http_request_duration_seconds_sum {:.6}\n",
-        HTTP_REQUEST_DURATION_MICROSECONDS_TOTAL.load(Ordering::Relaxed) as f64 / 1_000_000.0
-    ));
 
     body.push_str("# HELP backend_websocket_close_total How WebSocket connections ended.\n# TYPE backend_websocket_close_total counter\n");
-    for (i, reason) in WS_CLOSE_REASONS.iter().enumerate() {
-        body.push_str(&format!(
-            "backend_websocket_close_total{{reason=\"{reason}\"}} {}\n",
-            WS_CLOSE_COUNTS[i].load(Ordering::Relaxed)
-        ));
+    for (index, reason) in WS_CLOSE_REASONS.iter().enumerate() {
+        writeln!(
+            body,
+            "backend_websocket_close_total{{reason=\"{reason}\"}} {}",
+            WS_CLOSE_COUNTS[index].load(Ordering::Relaxed)
+        )
+        .expect("writing metrics to a string cannot fail");
     }
 
     body.push_str("# HELP backend_hackatime_polls_total Hackatime stats polls by outcome.\n# TYPE backend_hackatime_polls_total counter\n");
-    for (i, outcome) in HACKATIME_OUTCOMES.iter().enumerate() {
-        body.push_str(&format!(
-            "backend_hackatime_polls_total{{outcome=\"{outcome}\"}} {}\n",
-            HACKATIME_POLL_COUNTS[i].load(Ordering::Relaxed)
-        ));
+    for (index, outcome) in HACKATIME_OUTCOMES.iter().enumerate() {
+        writeln!(
+            body,
+            "backend_hackatime_polls_total{{outcome=\"{outcome}\"}} {}",
+            HACKATIME_POLL_COUNTS[index].load(Ordering::Relaxed)
+        )
+        .expect("writing metrics to a string cannot fail");
     }
 
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_histograms_and_statuses_are_route_aware() {
+        // No middleware records metric scrapes, making this route isolated in tests.
+        let route = "/api/metrics";
+        let route_index = http_route_index(route);
+        let before = HTTP_METRICS.lock().unwrap().clone();
+
+        record_http_request(route, Duration::from_millis(2), 204);
+        record_http_request(route, Duration::from_millis(750), 500);
+
+        let after = HTTP_METRICS.lock().unwrap().clone();
+        assert_eq!(
+            after.requests_by_route[route_index],
+            before.requests_by_route[route_index] + 2
+        );
+        assert_eq!(
+            after.responses_by_route_and_class[route_index][1],
+            before.responses_by_route_and_class[route_index][1] + 1
+        );
+        assert_eq!(
+            after.responses_by_route_and_class[route_index][4],
+            before.responses_by_route_and_class[route_index][4] + 1
+        );
+        assert_eq!(
+            after.duration_microseconds_by_route[route_index],
+            before.duration_microseconds_by_route[route_index] + 752_000
+        );
+        assert_eq!(
+            after.duration_buckets_by_route[route_index][0],
+            before.duration_buckets_by_route[route_index][0] + 1
+        );
+        assert_eq!(
+            after.duration_buckets_by_route[route_index][6],
+            before.duration_buckets_by_route[route_index][6] + 2
+        );
+
+        let output = render(3);
+        assert!(output.contains("backend_sessions_active 3\n"));
+        assert!(
+            output.contains(
+                "backend_http_responses_total{route=\"/api/metrics\",status_class=\"5xx\"}"
+            )
+        );
+        assert!(
+            output.contains("backend_http_request_duration_seconds_count{route=\"/api/metrics\"}")
+        );
+    }
+
+    #[test]
+    fn unknown_routes_and_statuses_use_bounded_labels() {
+        assert_eq!(http_route_index("/not/a/real/route"), UNMATCHED_ROUTE_INDEX);
+        assert_eq!(http_status_class_index(200), 1);
+        assert_eq!(http_status_class_index(429), 3);
+        assert_eq!(http_status_class_index(503), 4);
+        assert_eq!(http_status_class_index(0), 5);
+        assert_eq!(http_status_class_index(999), 5);
+    }
 }

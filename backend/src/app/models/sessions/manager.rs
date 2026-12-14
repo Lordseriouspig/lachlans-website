@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026 Lachlan
+ * Copyright (C) 2026 Lordseriouspig
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as
@@ -14,12 +14,13 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+use crate::app::models::api::api_state::SharedApiState;
 use crate::app::models::sessions::session::{Session, SessionHandle};
 use crate::app::models::sessions::shared_sessions::SharedSessions;
+use crate::telemetry::record_error;
 use std::collections::HashMap;
 use tracing::Instrument;
 use uuid::Uuid;
-use crate::app::models::api::api_state::SharedApiState;
 
 pub struct SessionManager {
     sessions: HashMap<Uuid, SessionHandle>,
@@ -44,6 +45,7 @@ impl SessionManager {
         tokio::spawn(
             async move {
                 if let Err(err) = session.run().await {
+                    record_error(&tracing::Span::current(), "session.run", &err);
                     tracing::error!(%err, "Session exited with error")
                 };
                 tracing::info!("Destroying session");
@@ -51,7 +53,11 @@ impl SessionManager {
                 let mut sessions = shared.write().await;
                 sessions.destroy_session(&id);
             }
-            .instrument(tracing::info_span!("session", session_id = %id)),
+            .instrument(tracing::info_span!(
+                "session",
+                "otel.kind" = "internal",
+                "session.id" = %id
+            )),
         );
 
         id

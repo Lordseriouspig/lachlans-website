@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026 Lachlan
+ * Copyright (C) 2026 Lordseriouspig
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as
@@ -22,6 +22,7 @@ use crate::metrics::{
     WEBSOCKET_LAGGED_MESSAGES, WEBSOCKET_MESSAGES_IN, WEBSOCKET_MESSAGES_OUT, record_http_request,
     record_websocket_close,
 };
+use crate::telemetry::extract_trace_context;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 use axum::http::header::AUTHORIZATION;
@@ -33,7 +34,7 @@ use axum::{
         Json, Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     routing::{get, post},
 };
 use axum_governor::{GovernorConfigBuilder, GovernorLayer, Quota, extractor::SmartIp, nz};
@@ -62,40 +63,69 @@ pub async fn req_logger(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let _peer = addr;
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let route = http_route_template(method.as_str(), &path);
+    let otel_method = canonical_http_method(method.as_str());
     let client_ip = req
         .headers()
         .get("x-real-ip")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_else(|| addr.ip().to_string());
-    let span = tracing::info_span!(
-        "http.request",
-        "otel.kind" = "Server",
-        method = %method,
-        route,
-        client_ip = tracing::field::Empty,
-        status_code = tracing::field::Empty,
-        duration_ms = tracing::field::Empty,
-        error = tracing::field::Empty
-    );
-    let response = next.run(req).instrument(span.clone()).await;
+    let noisy = matches!(route, "/health" | "/api/metrics");
+    let span = if noisy {
+        Span::none()
+    } else {
+        let span_name = http_span_name(method.as_str(), route);
+        let span = info_span!(
+            "http.request",
+            "otel.name" = %span_name,
+            "otel.kind" = "server",
+            "http.request.method" = otel_method,
+            "http.request.method_original" = tracing::field::Empty,
+            "http.route" = route,
+            "url.path" = %path,
+            "client.address" = %client_ip,
+            "http.response.status_code" = tracing::field::Empty,
+            "error.type" = tracing::field::Empty,
+            duration_ms = tracing::field::Empty
+        );
+        if method.as_str() != otel_method {
+            span.record("http.request.method_original", method.as_str());
+        }
+        let parent_context = extract_trace_context(req.headers());
+        if parent_context.span().span_context().is_valid() {
+            let _ = span.set_parent(parent_context);
+        }
+        span
+    };
+
+    let mut response = next.run(req).instrument(span.clone()).await;
     let elapsed = started.elapsed();
     let status = response.status().as_u16();
-    span.record("client_ip", client_ip.as_str());
-    // /api/metrics is Alloy's own scrape target; counting it would add one
-    // constant-duration sample every 15s to the request metrics.
+
     if route != "/api/metrics" {
         record_http_request(route, elapsed, status);
     }
-    span.record("status_code", status);
+
+    if noisy {
+        tracing::debug!(
+            method = %method,
+            route,
+            status,
+            duration_ms = elapsed.as_secs_f64() * 1000.0,
+            "request completed"
+        );
+        return response;
+    }
+
+    span.record("http.response.status_code", status);
     span.record("duration_ms", elapsed.as_secs_f64() * 1000.0);
-    span.record("error", status >= 500);
     if status >= 500 {
+        // A server span is erroneous for 5xx; caller-side 4xx is not a server error.
+        span.record("error.type", status.to_string());
         span.set_status(OtelStatus::error(format!("HTTP {status} response")));
     }
     let context = span.context();
@@ -104,22 +134,62 @@ pub async fn req_logger(
     let trace_id = span_context
         .is_valid()
         .then(|| span_context.trace_id().to_string());
-    let span_id = span_context
-        .is_valid()
-        .then(|| span_context.span_id().to_string());
-    span.in_scope(|| {
-        tracing::info!(
-            method = %method,
-            route,
-            status,
-            client_ip = %client_ip,
-            trace_id = trace_id.as_deref().unwrap_or(""),
-            span_id = span_id.as_deref().unwrap_or(""),
-            duration_ms = elapsed.as_secs_f64() * 1000.0,
-            "request completed"
-        );
-    });
+
+    if status >= 400
+        && let Some(header) = trace_id
+            .as_deref()
+            .and_then(|trace_id| HeaderValue::from_str(trace_id).ok())
+    {
+        response.headers_mut().insert("x-trace-id", header);
+    }
+
+    if status >= 500 {
+        span.in_scope(|| {
+            tracing::error!(
+                method = %method,
+                route,
+                status,
+                client_ip = %client_ip,
+                duration_ms = elapsed.as_secs_f64() * 1000.0,
+                "request completed"
+            );
+        });
+    } else {
+        span.in_scope(|| {
+            tracing::info!(
+                method = %method,
+                route,
+                status,
+                client_ip = %client_ip,
+                duration_ms = elapsed.as_secs_f64() * 1000.0,
+                "request completed"
+            );
+        });
+    }
     response
+}
+
+fn canonical_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+fn http_span_name(method: &str, route: &str) -> String {
+    let method = match canonical_http_method(method) {
+        "_OTHER" => "HTTP",
+        method => method,
+    };
+    format!("{method} {route}")
 }
 
 fn http_route_template(method: &str, path: &str) -> &'static str {
@@ -192,12 +262,27 @@ pub async fn start_server(sessions: SharedSessions) -> Result<()> {
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
+struct ActiveWebSocketConnection;
+
+impl ActiveWebSocketConnection {
+    fn new() -> Self {
+        WEBSOCKET_CONNECTIONS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        WEBSOCKET_CONNECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ActiveWebSocketConnection {
+    fn drop(&mut self) {
+        WEBSOCKET_CONNECTIONS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn wait_for_signal() {
     #[cfg(unix)]
     let signal = async {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM handler");
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => tracing::info!(signal = "SIGINT", "Shutdown signal received"),
             _ = sigterm.recv() => tracing::info!(signal = "SIGTERM", "Shutdown signal received"),
@@ -269,14 +354,21 @@ async fn ws_handler(
     let rx = session.output_tx.subscribe();
     let tx = session.input_tx.clone();
 
-    ws.on_upgrade(move |socket| {
-        handle_socket(socket, rx, tx).instrument(info_span!(
-            "websocket.connection",
-            session_id = %id,
-            duration_ms = tracing::field::Empty,
-            close_reason = tracing::field::Empty
-        ))
+    let connection_span = info_span!(
+        "websocket.connection",
+        "otel.kind" = "server",
+        "network.protocol.name" = "websocket",
+        "session.id" = %id,
+        duration_ms = tracing::field::Empty,
+        close_reason = tracing::field::Empty,
+        "error.type" = tracing::field::Empty
+    );
+    let failed_upgrade_span = connection_span.clone();
+    ws.on_failed_upgrade(move |error| {
+        failed_upgrade_span.record("close_reason", "upgrade_failed");
+        crate::telemetry::record_error(&failed_upgrade_span, "websocket.upgrade", error);
     })
+    .on_upgrade(move |socket| handle_socket(socket, rx, tx).instrument(connection_span))
     .into_response()
 }
 
@@ -286,8 +378,7 @@ async fn handle_socket(
     tx: UnboundedSender<ClientInput>,
 ) {
     let connection_started = Instant::now();
-    WEBSOCKET_CONNECTIONS_ACTIVE.fetch_add(1, Ordering::Relaxed);
-    WEBSOCKET_CONNECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let _active_connection = ActiveWebSocketConnection::new();
     tracing::debug!("ws upgrade");
     let close_reason: &str;
     loop {
@@ -318,6 +409,7 @@ async fn handle_socket(
                             close_reason = "send_error";
                             break;
                         }
+                        WEBSOCKET_MESSAGES_OUT.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         WEBSOCKET_LAGGED_MESSAGES.fetch_add(n, Ordering::Relaxed);
@@ -428,6 +520,7 @@ async fn handle_socket(
         close_reason,
         "send_error" | "broadcast_closed" | "input_forward_error" | "socket_error"
     ) {
+        Span::current().record("error.type", close_reason);
         Span::current().set_status(OtelStatus::error(close_reason));
     }
     record_websocket_close(close_reason);
@@ -439,11 +532,10 @@ async fn handle_socket(
     if let Err(err) = tx.send(ClientInput::Disconnect) {
         tracing::warn!(%err, "Error sending disconnect message");
     };
-    WEBSOCKET_CONNECTIONS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
 }
 
-fn parse_input(text: &String) -> Option<ClientInput> {
-    let msg: WireInput = serde_json::from_str(&text).ok()?;
+fn parse_input(text: &str) -> Option<ClientInput> {
+    let msg: WireInput = serde_json::from_str(text).ok()?;
 
     match msg {
         WireInput::Key { key } => {
@@ -464,5 +556,22 @@ fn parse_input(text: &String) -> Option<ClientInput> {
 
         WireInput::Resize { cols, rows } => Some(ClientInput::Resize { cols, rows }),
         WireInput::Ready => Some(ClientInput::Ready),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonical_http_method, http_route_template, http_span_name};
+
+    #[test]
+    fn trace_names_use_bounded_routes_and_methods() {
+        assert_eq!(canonical_http_method("GET"), "GET");
+        assert_eq!(canonical_http_method("CUSTOM"), "_OTHER");
+        assert_eq!(http_span_name("CUSTOM", "/unmatched"), "HTTP /unmatched");
+        assert_eq!(
+            http_route_template("GET", "/api/ws/arbitrary-session-uuid"),
+            "/api/ws/{id}"
+        );
+        assert_eq!(http_route_template("BREW", "/api/session"), "/unmatched");
     }
 }

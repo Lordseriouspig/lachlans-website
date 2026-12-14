@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026 Lachlan
+ * Copyright (C) 2026 Lordseriouspig
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as
@@ -18,8 +18,14 @@
 pub mod app;
 pub mod metrics;
 pub mod middleware;
+pub mod telemetry;
 pub mod tui;
 
+use crate::app::api_poller::spawn_poller;
+use crate::app::models::api::api_state::{ApiState, SharedApiState};
+use crate::app::models::api::stats::StatsConf;
+use crate::app::models::sessions::manager::SessionManager;
+use crate::middleware::websocket::server::start_server;
 use color_eyre::Result;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
@@ -28,13 +34,8 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use std::env;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::Instrument;
 use tracing_subscriber::EnvFilter;
-use crate::app::api_poller::spawn_poller;
-use crate::app::models::api::api_state::{ApiState, SharedApiState};
-use crate::app::models::api::stats::StatsConf;
-use crate::app::models::sessions::manager::SessionManager;
-use crate::middleware::websocket::server::start_server;
+use tracing_subscriber::filter::filter_fn;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -64,6 +65,8 @@ async fn main() -> Result<()> {
         default_hook(info);
     }));
 
+    global::set_text_map_propagator(opentelemetry_sdk::propagation::TraceContextPropagator::new());
+
     // Surface OTel export failures in the logs instead of failing silently.
     // The sdk emits them through tracing when the "internal-logs" feature is on.
     let tracer_provider = if let Ok(endpoint) = env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
@@ -91,7 +94,7 @@ async fn main() -> Result<()> {
                             env!("CARGO_PKG_VERSION"),
                         ))
                         .with_attribute(opentelemetry::KeyValue::new(
-                            "deployment.environment",
+                            "deployment.environment.name",
                             env::var("APP_ENV").unwrap_or_else(|_| "unknown".to_string()),
                         ))
                         .build(),
@@ -114,26 +117,26 @@ async fn main() -> Result<()> {
         // passed explicitly via with_tracer, or nothing is ever exported.
         tracing_opentelemetry::layer()
             .with_tracer(provider.tracer("lachlans-website-backend"))
-            .with_filter(EnvFilter::new("trace"))
+            .with_filter(filter_fn(crate::telemetry::collect_trace_telemetry))
             .boxed()
     } else {
         tracing_opentelemetry::layer()
-            .with_filter(EnvFilter::new("trace"))
+            .with_filter(filter_fn(crate::telemetry::collect_trace_telemetry))
             .boxed()
     };
 
+    let log_layer = tracing_subscriber::fmt::layer()
+        .json()
+        .event_format(crate::telemetry::TraceJson::default())
+        .with_filter(EnvFilter::from_default_env());
     tracing_subscriber::registry()
-        .with(EnvFilter::from_default_env())
-        .with(tracing_subscriber::fmt::layer().json())
-        // Export spans at every level regardless of RUST_LOG: log verbosity
-        // should not silently gate trace collection.
+        .with(log_layer)
         .with(otel_layer)
         .try_init()?;
 
     tracing::info!(debug=%cfg!(debug_assertions), "Starting!");
 
-    let api_state: SharedApiState =
-        Arc::new(RwLock::new(ApiState::default()));
+    let api_state: SharedApiState = Arc::new(RwLock::new(ApiState::default()));
     let poller_state = api_state.clone();
     let api_client = reqwest::Client::new();
 
@@ -144,26 +147,19 @@ async fn main() -> Result<()> {
         api_key: env::var("HACKATIME_STATS_API_KEY").ok(),
     };
 
-    let poller = tokio::spawn(
-        async move {
-            spawn_poller(poller_state, api_client, stats_cfg).await;
-        }
-            .instrument(tracing::info_span!("API Poller")),
-    );
+    let poller = tokio::spawn(spawn_poller(poller_state, api_client, stats_cfg));
 
-    let sessions = Arc::new(RwLock::new(
-        SessionManager::new(api_state.clone()),
-    ));
+    let sessions = Arc::new(RwLock::new(SessionManager::new(api_state.clone())));
 
     let server_result = start_server(sessions).await;
 
     poller.abort();
     let _ = poller.await;
 
-    if let Some(provider) = tracer_provider {
-        if let Err(err) = provider.shutdown() {
-            tracing::error!(error = ?err, "Failed to flush telemetry on shutdown");
-        }
+    if let Some(provider) = tracer_provider
+        && let Err(err) = provider.shutdown()
+    {
+        tracing::error!(error = ?err, "Failed to flush telemetry on shutdown");
     }
 
     server_result?;
